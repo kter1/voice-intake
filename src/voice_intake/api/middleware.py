@@ -9,16 +9,26 @@ _TWILIO_WEBHOOK = "/telephony/twilio/voice"
 
 
 class APIKeyMiddleware(BaseHTTPMiddleware):
-    def __init__(self, app, api_key: str) -> None:  # type: ignore[no-untyped-def]
+    """Require X-API-Key on every HTTP route.
+
+    The Twilio webhook is exempt only while it authenticates callers itself by
+    checking Twilio's request signature. With that check mocked out, it needs
+    the API key like any other route.
+    """
+
+    def __init__(  # type: ignore[no-untyped-def]
+        self, app, api_key: str, twilio_signature_checked: bool = False
+    ) -> None:
         super().__init__(app)
         self._key = api_key
+        self._twilio_signature_checked = twilio_signature_checked
 
     async def dispatch(self, request, call_next):  # type: ignore[no-untyped-def]
         if not self._key:
             return await call_next(request)
         if request.method == "OPTIONS":
             return await call_next(request)
-        if request.url.path == _TWILIO_WEBHOOK:
+        if self._twilio_signature_checked and request.url.path == _TWILIO_WEBHOOK:
             return await call_next(request)
         provided = request.headers.get("X-API-Key")
         if not verify_api_key(provided, self._key):

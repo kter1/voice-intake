@@ -149,7 +149,7 @@ All settings are read from environment variables or a `.env` file (see `.env.exa
 | `RAG_SEED_PATH` | - | Directory seeded into ChromaDB at startup when `MOCK_RAG=false` |
 | `TWILIO_ACCOUNT_SID` | - | Required for inbound phone calls |
 | `TWILIO_AUTH_TOKEN` | - | Required for inbound phone calls |
-| `API_KEY` | - | Protects HTTP routes and disables docs when set |
+| `API_KEY` | - | Protects HTTP routes and disables docs when set. The Twilio webhook is exempt only when `MOCK_TWILIO_VALIDATE=false`, because it then checks Twilio's signature |
 | `STREAM_AUTH_SECRET` | - | Signs Twilio media-stream WebSocket tokens |
 | `AUDIT_HMAC_SECRET` | - | Signs the per-session audit chain |
 | `VITE_API_KEY` | - | Internal dashboard build-time API key forwarding |
@@ -257,7 +257,7 @@ The repository ships pre-configured for local evaluation. The settings below des
 1. Set `DATABASE_URL` to a PostgreSQL connection string.
 2. Set `CHROMA_PATH` to a persistent directory.
 3. Set `LLM_API_KEY`, `DEEPGRAM_API_KEY`, and `TWILIO_*` credentials.
-4. Set `MOCK_LLM=false` and `MOCK_ASR=false`.
+4. Set `MOCK_LLM=false`, `MOCK_ASR=false`, and `MOCK_TWILIO_VALIDATE=false`.
 5. Set `API_KEY`, `STREAM_AUTH_SECRET`, and `AUDIT_HMAC_SECRET` to enable the auth and audit surfaces.
 6. Expose on HTTPS (required for Twilio webhook signature validation).
 7. `uvicorn voice_intake.api.app:app --host 0.0.0.0 --port 8000 --workers 4`

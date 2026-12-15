@@ -45,7 +45,11 @@ def validate_twilio_signature(
 
     Uses ``twilio.request_validator.RequestValidator`` from the Twilio SDK.
     Returns False (rather than raising) on any error so callers can return 403.
+    A blank auth token is always rejected: anyone can sign with an empty key.
     """
+    if not auth_token:
+        logger.warning("Twilio webhook rejected: TWILIO_AUTH_TOKEN is not set")
+        return False
     try:
         from twilio.request_validator import RequestValidator  # type: ignore[import]
 
