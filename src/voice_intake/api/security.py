@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
+import secrets
 import time
 
 from voice_intake.config import Settings
@@ -54,9 +55,12 @@ def resolve_runtime_secrets(settings: Settings) -> tuple[str, str]:
         )
         if twilio_real and not settings.stream_auth_secret:
             raise RuntimeError("STREAM_AUTH_SECRET is required for real Twilio streaming")
+        # DEV_STREAM_SECRET is published in this repository, so a secured app must
+        # never sign with it. An unguessable per-process secret keeps the stream
+        # closed to forged tokens when telephony is mocked or not configured.
         return (
             settings.audit_hmac_secret,
-            settings.stream_auth_secret or DEV_STREAM_SECRET,
+            settings.stream_auth_secret or secrets.token_hex(32),
         )
 
     if not settings.audit_hmac_secret:

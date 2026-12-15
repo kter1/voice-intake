@@ -3,9 +3,17 @@ from __future__ import annotations
 import unittest
 
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.pool import StaticPool
 
 from voice_intake.api.app import create_app
-from voice_intake.api.security import DEV_AUDIT_SECRET, DEV_STREAM_SECRET, resolve_runtime_secrets
+from voice_intake.api.security import (
+    DEV_AUDIT_SECRET,
+    DEV_STREAM_SECRET,
+    make_stream_token,
+    resolve_runtime_secrets,
+    verify_stream_token,
+)
 from voice_intake.config import Settings
 from voice_intake.db import create_tables, get_engine, make_session_factory
 
@@ -100,3 +108,79 @@ class HTTPAuthTest(unittest.TestCase):
         with self.assertRaises(Exception):
             with self.client.websocket_connect("/ws/supervisors?api_key=wrong"):
                 pass
+
+
+WEBHOOK = "/telephony/twilio/voice"
+
+
+def _make_telephony_client(**overrides) -> tuple[object, TestClient]:  # type: ignore[no-untyped-def]
+    values = {
+        "database_url": "sqlite:///:memory:",
+        "mock_llm": True,
+        "mock_asr": True,
+        "mock_rag": True,
+        "api_key": "test123",
+        "audit_hmac_secret": "audit-secret",
+        "stream_auth_secret": "",
+        "twilio_account_sid": "",
+        "twilio_auth_token": "",
+        "mock_twilio_validate": False,
+    }
+    app = create_app(settings=Settings(**{**values, **overrides}))
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    create_tables(engine)
+    app.state.session_factory = make_session_factory(engine)
+    return app, TestClient(app, raise_server_exceptions=False)
+
+
+class TelephonyAuthTest(unittest.TestCase):
+    """A secured app must not leave the phone endpoints open."""
+
+    def test_secured_app_never_uses_the_published_stream_secret(self) -> None:
+        for mocked in (True, False):
+            with self.subTest(mock_twilio_validate=mocked):
+                app, _ = _make_telephony_client(mock_twilio_validate=mocked)
+                forged = make_stream_token("session-1", DEV_STREAM_SECRET)
+                self.assertNotEqual(app.state.stream_secret, DEV_STREAM_SECRET)
+                self.assertFalse(
+                    verify_stream_token(forged, "session-1", app.state.stream_secret)
+                )
+
+    def test_generated_stream_secret_differs_between_apps(self) -> None:
+        first, _ = _make_telephony_client()
+        second, _ = _make_telephony_client()
+        self.assertNotEqual(first.state.stream_secret, second.state.stream_secret)
+
+    def test_mocked_webhook_requires_api_key(self) -> None:
+        _, client = _make_telephony_client(mock_twilio_validate=True)
+        self.assertEqual(client.post(WEBHOOK, data={"CallSid": "CA1"}).status_code, 401)
+
+    def test_webhook_rejects_empty_key_signature_when_token_is_blank(self) -> None:
+        from twilio.request_validator import RequestValidator  # type: ignore[import]
+
+        _, client = _make_telephony_client()
+        params = {"CallSid": "CA1"}
+        signature = RequestValidator("").compute_signature(f"http://testserver{WEBHOOK}", params)
+        response = client.post(
+            WEBHOOK, data=params, headers={"X-Twilio-Signature": signature}
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_signed_webhook_does_not_need_api_key(self) -> None:
+        from twilio.request_validator import RequestValidator  # type: ignore[import]
+
+        _, client = _make_telephony_client(
+            twilio_account_sid="AC1", twilio_auth_token="token", stream_auth_secret="stream"
+        )
+        params = {"CallSid": "CA1", "From": "+15551234567", "To": "+18005551234"}
+        signature = RequestValidator("token").compute_signature(
+            f"http://testserver{WEBHOOK}", params
+        )
+        response = client.post(
+            WEBHOOK, data=params, headers={"X-Twilio-Signature": signature}
+        )
+        self.assertEqual(response.status_code, 200)

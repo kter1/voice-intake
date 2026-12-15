@@ -219,7 +219,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.stream_secret = stream_secret
     app.state.supervisor_ws_manager = SupervisorWSManager()
 
-    app.add_middleware(APIKeyMiddleware, api_key=runtime_settings.api_key)
+    app.add_middleware(
+        APIKeyMiddleware,
+        api_key=runtime_settings.api_key,
+        twilio_signature_checked=not runtime_settings.mock_twilio_validate,
+    )
     cors_origins = ["http://localhost:5173", "http://localhost:4173"] + list(
         getattr(runtime_settings, "cors_origins", [])
     )
