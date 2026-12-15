@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,6 +19,7 @@ from voice_intake.api.routers import (
     sessions,
     supervisor,
     telephony,
+    tts,
     turns,
 )
 from voice_intake.api.security import (
@@ -32,12 +34,27 @@ from voice_intake.knowledge.retrieval import KnowledgeRetriever
 from voice_intake.llm.client import LLMClient
 from voice_intake.llm.dispatch import propose_next_action
 from voice_intake.llm.ollama_client import OllamaClient
+from voice_intake.tts import build_tts
 
 _log = logging.getLogger(__name__)
 
 
+RAG_EXTRA_HINT = (
+    "Real RAG (MOCK_RAG=false) needs the optional 'rag' dependencies: "
+    "run `make install-rag`, or `pip install -e \".[rag]\"`."
+)
+
+
 def _open_chroma(settings: Settings):  # type: ignore[no-untyped-def]
-    import chromadb  # type: ignore[import]
+    try:
+        import chromadb  # type: ignore[import]
+    except ImportError:
+        if settings.mock_rag:
+            # Lightweight install: no knowledge store. /knowledge endpoints
+            # answer 503 and the scripted demo does not need one.
+            _log.info("chromadb not installed; knowledge store disabled (MOCK_RAG=true)")
+            return None
+        raise RuntimeError(RAG_EXTRA_HINT) from None
 
     if settings.chroma_path == ":memory:":
         return chromadb.EphemeralClient()
@@ -67,6 +84,33 @@ def _build_llm_client(settings: Settings) -> LLMClient | OllamaClient | None:
     )
 
 
+DEFAULT_PRACTICE_FACTS_PATH = "data/rag_seed/demo_practice"
+
+
+def _build_reply_composer(settings: Settings):
+    """Reply composer for the scripted demo; (None, None) when not in use."""
+    if not settings.demo_router:
+        return None, None
+    from voice_intake.replies import OllamaPhraser, ReplyComposer, load_practice_facts
+
+    facts = load_practice_facts(settings.rag_seed_path or DEFAULT_PRACTICE_FACTS_PATH)
+    phraser = None
+    if settings.natural_replies:
+        phraser = OllamaPhraser(
+            settings.ollama_base_url,
+            settings.ollama_model,
+            facts,
+            keep_alive=settings.reply_model_keep_alive,
+        )
+    composer = ReplyComposer(
+        facts=facts,
+        phraser=phraser,
+        timeout_seconds=settings.reply_timeout_seconds,
+        ack_timeout_seconds=min(3.0, settings.reply_timeout_seconds),
+    )
+    return composer, phraser
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     settings: Settings = app.state.settings
@@ -81,10 +125,13 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # so the dependency won't re-instantiate from chroma_client.
         app.state.retriever = None
     else:
-        app.state.retriever = KnowledgeRetriever(
-            app.state.chroma_client,
-            embed_fn=getattr(app.state, "embed_fn", None),
-        )
+        try:
+            app.state.retriever = KnowledgeRetriever(
+                app.state.chroma_client,
+                embed_fn=getattr(app.state, "embed_fn", None),
+            )
+        except ImportError:
+            raise RuntimeError(RAG_EXTRA_HINT) from None
         if settings.rag_seed_path:
             seed_path = Path(settings.rag_seed_path)
             if seed_path.exists():
@@ -130,9 +177,25 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
     else:
         app.state.demo_router = None
+    app.state.reply_composer, phraser = _build_reply_composer(settings)
+    warm_ups = []
+    if phraser is not None:
+        warm_ups.append(asyncio.create_task(phraser.warm_up()))
+    app.state.tts = (
+        build_tts(settings.tts_model_dir, settings.tts_model_file, settings.tts_voice)
+        if settings.tts_enabled
+        else None
+    )
+    if app.state.tts is not None:
+        # Load the voice model off the event loop so the first reply isn't slow.
+        warm_ups.append(asyncio.create_task(asyncio.to_thread(app.state.tts.load)))
     try:
         yield
     finally:
+        for task in warm_ups:
+            task.cancel()
+        if phraser is not None:
+            await phraser.aclose()
         llm_client = getattr(app.state, "llm_client", None)
         if llm_client is not None:
             await llm_client.aclose()
@@ -176,6 +239,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(knowledge.router)
     app.include_router(telephony.router)
     app.include_router(capabilities.router)
+    app.include_router(tts.router)
 
     @app.websocket("/ws/supervisors")
     async def supervisors_ws(websocket: WebSocket) -> None:

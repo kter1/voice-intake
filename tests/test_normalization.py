@@ -129,3 +129,56 @@ def test_normalize_turn_keeps_valid_dob_segments(monkeypatch):
     dob_segments = [s for s in result.normalized_segments if s.field_type == "dob"]
     assert len(dob_segments) == 1
     assert dob_segments[0].normalized_value == "2001-08-07"
+
+
+# ── normalize_dob: spoken and written forms ───────────────────────────────────
+# The demo asks "say it like month, day, year" and browser speech recognition
+# writes "March 4th, 1985", so these must parse, not loop on dob_clarification.
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "March 4 1985",
+        "March 4, 1985",
+        "march 4th, 1985",
+        "March fourth 1985",
+        "Mar. 4, 1985",
+        "4 March 1985",
+        "the 4th of March 1985",
+        "My birthday is March 4, 1985",
+        "it's 3/4/1985",
+        "03-04-1985",
+        "1985-03-04",
+    ],
+)
+def test_normalize_dob_accepts_spoken_and_written_forms(raw):
+    assert normalize_dob(raw) == "1985-03-04"
+
+
+def test_normalize_dob_compound_ordinal_day():
+    assert normalize_dob("March twenty-first, 1990") == "1990-03-21"
+    assert normalize_dob("July thirty first 1990") == "1990-07-31"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "March 4",  # no year
+        "May 20 minutes",  # not a date
+        "I was born in 1985",
+        "February 30, 2000",  # calendar-invalid
+        "March 32 1985",
+        "call me at 555-123-4567",
+    ],
+)
+def test_normalize_dob_rejects_non_dates(raw):
+    assert normalize_dob(raw) is None
+
+
+def test_normalize_turn_extracts_spoken_dob_segment():
+    turn = _make_turn("my date of birth is March 4th, 1985")
+    result = normalize_turn(turn)
+    dob_segments = [s for s in result.normalized_segments if s.field_type == "dob"]
+    assert len(dob_segments) == 1
+    assert dob_segments[0].normalized_value == "1985-03-04"

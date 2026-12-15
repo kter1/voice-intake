@@ -545,6 +545,20 @@ class LlmBoundaryPhiRedactionTest(unittest.TestCase):
         self.assertIn("[DOB]", user_content)
         self.assertIn("[CALLBACK_NUMBER]", user_content)
 
+    def test_spoken_dob_redacted_in_user_message(self):
+        from voice_intake.llm.common import build_user_message
+
+        prompt = {
+            "session_id": "s-1",
+            "current_state": "demographics",
+            "recent_turns": [
+                {"speaker": "caller", "transcript": "I was born March 14th, 1985"},
+            ],
+        }
+        user_content = build_user_message(prompt)
+        self.assertNotIn("March 14th, 1985", user_content)
+        self.assertIn("[DOB]", user_content)
+
     def test_digit_block_redacted_in_user_message(self):
         from voice_intake.llm.common import build_user_message
 

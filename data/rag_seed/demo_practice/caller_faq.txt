@@ -1,0 +1,26 @@
+Demo Practice Caller Questions
+
+You are speaking with an AI assistant for the demo practice. It helps callers
+request appointments, and staff review every request.
+
+Office hours are Monday through Friday, 8 a.m. to 5 p.m. The office is closed
+on Saturdays, Sundays, and major holidays.
+
+New patients are welcome. Walk-in visits are not available, so please call to
+schedule a visit.
+
+A new-patient visit takes about 45 minutes. A follow-up visit takes about 20
+minutes.
+
+Please arrive 15 minutes early and bring a photo ID, your insurance card, and a
+list of the medications you take.
+
+To cancel or reschedule, please give at least 24 hours of notice.
+
+Video visits are available for some follow-up appointments. Staff can confirm
+whether a visit can be done by video.
+
+Parking is free in the lot next to the building.
+
+This seed file is synthetic demo content. It contains no patient records,
+member identifiers, phone numbers, addresses, or real practice details.

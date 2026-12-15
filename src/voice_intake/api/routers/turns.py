@@ -8,6 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Request
 
 from voice_intake.api.deps import (
     get_demo_router,
+    get_reply_composer,
     get_knowledge_retriever,
     get_llm_client,
     get_opening_intent_router,
@@ -114,6 +115,7 @@ async def submit_turn(
     retriever: KnowledgeRetriever | None = Depends(get_knowledge_retriever),
     llm_client: object | None = Depends(get_llm_client),
     demo_router: object | None = Depends(get_demo_router),
+    reply_composer: object | None = Depends(get_reply_composer),
     safety_pre_router: object = Depends(get_safety_pre_router),
     opening_intent_router: object = Depends(get_opening_intent_router),
 ) -> TurnResponse:
@@ -251,6 +253,28 @@ async def submit_turn(
             proposal_id=proposal_id,
         )
         llm_end = time.perf_counter()
+
+        # Scripted demo: the router chose the step; the composer words it
+        # (an acknowledgment, or an answer to an off-script question). The
+        # result is screened again by the speech guard in the orchestrator.
+        if (
+            proposal is not None
+            and settings.demo_router
+            and reply_composer is not None
+            and proposal.spoken_text is None
+        ):
+            template = orchestrator.validator.template_bundle.template_for(proposal.template_id)
+            if template is not None:
+                template_text = template.content
+                for key, val in (proposal.variables or {}).items():
+                    template_text = template_text.replace(f"{{{{{key}}}}}", str(val))
+                proposal.spoken_text = await reply_composer.compose(
+                    state_before=session.current_state,
+                    transcript=body.transcript,
+                    turns=[(t.speaker.value, t.transcript) for t in history[-6:]],
+                    proposal=proposal,
+                    template_text=template_text,
+                )
 
     if proposal is None:
         validation_start = validation_start or time.perf_counter()

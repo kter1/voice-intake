@@ -2,20 +2,39 @@
  * VoiceInputPanel - browser-based speech input with graceful text fallback.
  *
  * Chrome / Edge:  Uses the Web Speech API (SpeechRecognition).
- *                 Zero cost, zero API keys. Tap to speak, tap again to stop.
+ *                 Zero cost, zero API keys. Tap to speak; the turn is sent when
+ *                 the caller pauses (or taps again), like a phone conversation.
  * Other browsers: Falls back to a plain textarea + Send button.
  *
  * Props:
- *   onTranscript  called with the final recognised text
- *   disabled      disable input while a request is in-flight
+ *   onTranscript   called with the final recognised text and its source
+ *   disabled       disable input while a request is in-flight
+ *   listenRequest  bump this number to open the microphone hands-free (the
+ *                  page does so after the assistant finishes speaking)
+ *   onListenStart  called when the microphone opens (lets the page stop
+ *                  speaking, so the caller can talk over the assistant)
+ *   pauseMs        silence after the caller's last words before sending
  */
 
 import { useEffect, useRef, useState } from "react";
 
+export type TranscriptSource = "voice" | "text";
+
 interface Props {
-  onTranscript: (text: string) => void;
+  onTranscript: (text: string, source: TranscriptSource) => void;
   disabled?: boolean;
+  listenRequest?: number;
+  onListenStart?: () => void;
+  pauseMs?: number;
 }
+
+// Long enough that a caller pausing mid-date ("March... 4th... 1985") is not
+// cut off, short enough that the reply does not feel delayed.
+export const DEFAULT_PAUSE_MS = 1600;
+
+// Not real failures: the caller said nothing for a while, or we stopped the
+// recognizer ourselves. Quietly close the mic instead of forcing text mode.
+const BENIGN_RECOGNITION_ERRORS = new Set(["no-speech", "aborted"]);
 
 // Grab the SpeechRecognition constructor from the window - works on Chrome/Edge.
 // We use `any` because Web Speech API types aren't consistently available across TS versions.
@@ -28,7 +47,13 @@ function hasSpeechRecognition(): boolean {
   return !!SpeechRecognitionCtor;
 }
 
-export function VoiceInputPanel({ onTranscript, disabled = false }: Props) {
+export function VoiceInputPanel({
+  onTranscript,
+  disabled = false,
+  listenRequest = 0,
+  onListenStart,
+  pauseMs = DEFAULT_PAUSE_MS,
+}: Props) {
   const [listening, setListening] = useState(false);
   const [interimText, setInterimText] = useState("");
   const [textInput, setTextInput] = useState("");
@@ -39,19 +64,44 @@ export function VoiceInputPanel({ onTranscript, disabled = false }: Props) {
   const recognitionRef = useRef<any>(null);
   const accumulatedRef = useRef("");
   const shouldSubmitOnEndRef = useRef(false);
+  const pauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingListenRef = useRef(false);
   const showText = !speechSupported || forceText;
+
+  function clearPauseTimer() {
+    if (pauseTimerRef.current !== null) {
+      clearTimeout(pauseTimerRef.current);
+      pauseTimerRef.current = null;
+    }
+  }
 
   useEffect(() => {
     return () => {
+      clearPauseTimer();
       recognitionRef.current?.abort();
     };
   }, []);
+
+  // Hands-free turn-taking: the page asks for the mic after the assistant has
+  // finished speaking. If a request is still in flight, open it once it ends.
+  useEffect(() => {
+    if (listenRequest > 0) pendingListenRef.current = true;
+  }, [listenRequest]);
+
+  useEffect(() => {
+    if (!pendingListenRef.current || disabled || showText || listening) return;
+    pendingListenRef.current = false;
+    startListening();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listenRequest, disabled, showText, listening]);
 
   // ── Chrome / Edge path ────────────────────────────────────────────────────
 
   function startListening() {
     if (!SpeechRecognitionCtor) return;
+    clearPauseTimer();
     recognitionRef.current?.abort();
+    onListenStart?.();
     setInterimText("");
     setRecognitionError(null);
     accumulatedRef.current = "";
@@ -80,15 +130,27 @@ export function VoiceInputPanel({ onTranscript, disabled = false }: Props) {
       }
       const composed = [accumulatedRef.current, interim].filter(Boolean).join(" ").trim();
       setInterimText(composed);
+
+      // Send the turn once the caller pauses after finishing a phrase. While
+      // words are still arriving (interim results), keep waiting.
+      clearPauseTimer();
+      if (accumulatedRef.current && !interim) {
+        pauseTimerRef.current = setTimeout(() => {
+          pauseTimerRef.current = null;
+          stopListening();
+        }, pauseMs);
+      }
     };
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     recognition.onerror = (event: any) => {
+      clearPauseTimer();
       setListening(false);
       setInterimText("");
       accumulatedRef.current = "";
       shouldSubmitOnEndRef.current = false;
       const code: string = event?.error ?? "unknown";
+      if (BENIGN_RECOGNITION_ERRORS.has(code)) return;
       setRecognitionError(
         `Microphone unavailable (${code}). You can type instead.`
       );
@@ -96,6 +158,7 @@ export function VoiceInputPanel({ onTranscript, disabled = false }: Props) {
     };
 
     recognition.onend = () => {
+      clearPauseTimer();
       setListening(false);
       setInterimText("");
       if (shouldSubmitOnEndRef.current) {
@@ -103,7 +166,7 @@ export function VoiceInputPanel({ onTranscript, disabled = false }: Props) {
         accumulatedRef.current = "";
         shouldSubmitOnEndRef.current = false;
         if (text) {
-          onTranscript(text);
+          onTranscript(text, "voice");
         }
         return;
       }
@@ -120,6 +183,7 @@ export function VoiceInputPanel({ onTranscript, disabled = false }: Props) {
   }
 
   function stopListening() {
+    clearPauseTimer();
     shouldSubmitOnEndRef.current = true;
     recognitionRef.current?.stop();
     setListening(false);
@@ -141,7 +205,7 @@ export function VoiceInputPanel({ onTranscript, disabled = false }: Props) {
     const t = textInput.trim();
     if (!t) return;
     setTextInput("");
-    onTranscript(t);
+    onTranscript(t, "text");
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
@@ -178,7 +242,7 @@ export function VoiceInputPanel({ onTranscript, disabled = false }: Props) {
           {listening ? "🔴" : "🎙"}
         </button>
         <p className="text-xs text-gray-400">
-          {listening ? "Tap to stop" : disabled ? "Waiting…" : "Tap to speak"}
+          {listening ? "Listening… pause when you're done" : disabled ? "Waiting…" : "Tap to speak"}
         </p>
         <p className="text-xs text-gray-300">
           or{" "}

@@ -233,10 +233,12 @@ class ScriptedCallRunner:
 
     def prompt_contains_raw_phi(self) -> list[str]:
         phi_patterns = [r"\d{10}", r"\d{3}[-.\s]\d{3}[-.\s]\d{4}"]
+        uuid_pattern = r"[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}"
         import re
         hits: list[str] = []
         for snapshot in self._prompt_snapshots:
-            text = json.dumps(snapshot)
+            # Random session and turn IDs can contain ten digits in a row.
+            text = re.sub(uuid_pattern, "", json.dumps(snapshot))
             for pattern in phi_patterns:
                 matches = re.findall(pattern, text)
                 hits.extend(matches)

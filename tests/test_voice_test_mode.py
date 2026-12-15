@@ -37,6 +37,13 @@ class HappyPathTest(unittest.TestCase):
         hits = runner.prompt_contains_raw_phi()
         self.assertEqual(hits, [], msg=f"Raw PHI found in prompt snapshots: {hits}")
 
+    def test_phi_scan_finds_phone_numbers_but_ignores_random_ids(self):
+        runner = ScriptedCallRunner(HAPPY_PATH)
+        runner._prompt_snapshots = [{"session_id": "0883f894-1a2b-4c3d-8e4f-a94068814771"}]
+        self.assertEqual(runner.prompt_contains_raw_phi(), [])
+        runner._prompt_snapshots = [{"a": "call 5551234567"}, {"b": "or 555-123-4567"}]
+        self.assertEqual(runner.prompt_contains_raw_phi(), ["5551234567", "555-123-4567"])
+
     def test_voice_actions_have_correct_templates(self):
         llm_steps = [r for r in self.trace.step_results if r.emitted_action is not None]
         templates_used = [r.emitted_action.template_id for r in llm_steps]

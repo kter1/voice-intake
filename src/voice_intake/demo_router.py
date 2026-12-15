@@ -387,6 +387,18 @@ class DemoRouter:
         # Note: emitting field_explanation_for_reason here would validator-reject
         # because that template's allowed_states is {REASON_FOR_VISIT} only.
         # Emergency / human handled before this dispatch.
+        #
+        # If the caller already said why ("I'd like an appointment for knee
+        # pain"), don't ask again: record the reason and move on to the name.
+        if intent in (Intent.APPOINTMENT_INTENT, Intent.SUBSTANTIVE, Intent.AFFIRMATION):
+            reason = (
+                _extract_stated_reason(transcript)
+                or _reason_from_question(transcript)
+                or _reason_from_statement(transcript)
+            )
+            if reason:
+                patch = _AppointmentPatch(session_id=session_id, reason_for_visit=reason)
+                return "patient_name_prompt", {}, CallState.IDENTITY_CAPTURE, patch
         return "appointment_reason_prompt", {}, CallState.REASON_FOR_VISIT, None
 
     def _dispatch_reason(
@@ -399,9 +411,28 @@ class DemoRouter:
         if intent == Intent.APPOINTMENT_INTENT and is_generic_appointment_only(transcript):
             return "appointment_reason_prompt", {}, CallState.REASON_FOR_VISIT, None
 
+        # "Yes, my knee hurts" classifies as AFFIRMATION because of the leading
+        # "yes"; judge it by what follows the filler instead.
+        answer = _strip_leading_filler(transcript)
+        if intent == Intent.AFFIRMATION and answer:
+            intent = classify_intent(answer)
+            if intent == Intent.APPOINTMENT_INTENT and is_generic_appointment_only(answer):
+                return "appointment_reason_prompt", {}, CallState.REASON_FOR_VISIT, None
+
+        # "Can you help with migraines?" states a reason; "Are you open
+        # Saturdays?" does not and must not become one. The reply composer
+        # answers the question; the router just asks again.
+        if is_offscript_question(answer):
+            reason = _reason_from_question(answer)
+            if reason is None:
+                return "appointment_reason_prompt", {}, CallState.REASON_FOR_VISIT, None
+            patch = _AppointmentPatch(session_id=session_id, reason_for_visit=reason)
+            return "patient_name_prompt", {}, CallState.IDENTITY_CAPTURE, patch
+
         # Substantive answer (or appointment intent with real content)
-        if intent in (Intent.SUBSTANTIVE, Intent.APPOINTMENT_INTENT):
-            patch = _AppointmentPatch(session_id=session_id, reason_for_visit=transcript.strip())
+        if intent in (Intent.SUBSTANTIVE, Intent.APPOINTMENT_INTENT) and answer:
+            reason = _extract_stated_reason(answer) or answer
+            patch = _AppointmentPatch(session_id=session_id, reason_for_visit=reason)
             return "patient_name_prompt", {}, CallState.IDENTITY_CAPTURE, patch
 
         # Affirmation / denial / refusal without context - re-ask
@@ -422,8 +453,16 @@ class DemoRouter:
             )
             return "cannot_schedule_without_identity", {}, CallState.HUMAN_TAKEOVER, patch
 
-        if intent in (Intent.SUBSTANTIVE, Intent.APPOINTMENT_INTENT):
-            patch = _AppointmentPatch(session_id=session_id, patient_name=transcript.strip())
+        if is_offscript_question(transcript):
+            return "patient_name_prompt", {}, CallState.IDENTITY_CAPTURE, None
+
+        # "Sure, it's Jordan Rivera" classifies as AFFIRMATION because of the
+        # leading "sure"; accept it when a name remains once that is stripped.
+        name = _extract_patient_name(transcript)
+        if intent in (Intent.SUBSTANTIVE, Intent.APPOINTMENT_INTENT) or (
+            intent == Intent.AFFIRMATION and classify_intent(name) == Intent.SUBSTANTIVE
+        ):
+            patch = _AppointmentPatch(session_id=session_id, patient_name=name)
             return "dob_prompt", {}, CallState.DEMOGRAPHICS, patch
 
         # Affirmation / denial without content - re-ask
@@ -448,6 +487,8 @@ class DemoRouter:
         from .normalization import normalize_dob
         parsed = normalize_dob(transcript)
         if parsed is None:
+            if is_offscript_question(transcript):
+                return "dob_prompt", {}, CallState.DEMOGRAPHICS, None
             # No parseable DOB - ask for clarification (self-loop)
             return "dob_clarification", {}, CallState.DEMOGRAPHICS, None
 
@@ -465,14 +506,17 @@ class DemoRouter:
             return "field_explanation_for_insurance", {}, CallState.INSURANCE, None
 
         # Off-script clinic question - interrogative starter only (NOT a bare "?").
-        # "Aetna?" should still route through check_network_status; only phrases
-        # like "Do you take walk-ins?" / "What about Medicare?" hand off.
-        if _looks_like_question(transcript):
-            patch = _AppointmentPatch(
-                session_id=session_id,
-                appointment_status=AppointmentStatus.HUMAN_TAKEOVER,
-            )
-            return "human_handoff", {}, CallState.HUMAN_TAKEOVER, patch
+        # "Aetna?" still routes through check_network_status. A question that
+        # names a known plan ("Do you take Aetna?") is an answer; any other
+        # ("Do you take walk-ins?") is answered by the reply composer and the
+        # insurance question asked again.
+        if is_offscript_question(transcript):
+            from .insurance import find_known_carrier
+
+            carrier = find_known_carrier(transcript)
+            if carrier is None:
+                return "insurance_prompt", {}, CallState.INSURANCE, None
+            transcript = carrier
 
         # Explicit non-self-pay refusal ("I refuse to give insurance", "skip")
         if intent == Intent.REFUSAL and not _looks_like_self_pay(transcript):
@@ -625,7 +669,9 @@ class DemoRouter:
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 _SELF_PAY_RE = re.compile(
-    r"\b(none|self[\s\-]?pay|no\s+insurance|uninsured)\b", re.IGNORECASE
+    r"\b(none|self[\s\-]?pay|no\s+insurance|uninsured|out\s+of\s+pocket"
+    r"|(?:don'?t|do\s+not)\s+have(?:\s+any)?\s+insurance)\b",
+    re.IGNORECASE,
 )
 
 
@@ -643,6 +689,111 @@ _IDENTITY_REFUSAL_TOKENS = {"none", "n/a", "na", "no"}
 def _is_identity_refusal(transcript: str, intent: str) -> bool:
     value = transcript.strip().lower()
     return intent == Intent.REFUSAL or value in _IDENTITY_REFUSAL_TOKENS
+
+
+# Conversational filler that can open any answer: "Yes, my knee hurts",
+# "Um, okay, it's Jordan". Requires a separator so names such as "Okayama" or
+# "Hiro" are left alone.
+_LEADING_FILLER_RE = re.compile(
+    r"^(?:(?:(?:hi|hello|hey)(?:\s+there)?|yes|yeah|yep|sure|ok|okay|um|uh|well)[\s,.!]+)+",
+    re.IGNORECASE,
+)
+
+
+def _strip_leading_filler(transcript: str) -> str:
+    return _LEADING_FILLER_RE.sub("", transcript.strip() + " ").strip().rstrip(".!?,").strip()
+
+
+# A reason stated together with the request: "an appointment for knee pain",
+# "see a doctor about my back", "come in because of a rash". Deliberately
+# narrow: without one of these connectors the assistant just asks.
+_STATED_REASON_RE = re.compile(
+    r"\b(?:appointments?|visit|check-?up|book(?:ing)?|schedul\w*"
+    r"|see\s+(?:a|the|someone|somebody)(?:\s+(?:doctor|specialist|provider))?"
+    r"|come\s+in|be\s+seen)\b"
+    r".*?\b(?:for|about|because\s+of|because|regarding|due\s+to)\s+(?P<reason>.+)$",
+    re.IGNORECASE,
+)
+# "...for tomorrow", "...for my son": a time or a person, not a reason.
+_NOT_A_REASON_RE = re.compile(
+    r"^(?:(?:my|our|a|an|the|this|next)\s+)?"
+    r"(?:today|tonight|tomorrow|next|this|monday|tuesday|wednesday|thursday|friday"
+    r"|saturday|sunday|morning|afternoon|evening|week|weekend|month|\d"
+    r"|son|daughter|child|children|kid|kids|baby|wife|husband|partner|mom|mother"
+    r"|dad|father|myself|me|him|her|them|someone|somebody|friend|family)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_stated_reason(transcript: str) -> str | None:
+    match = _STATED_REASON_RE.search(transcript.strip())
+    if not match:
+        return None
+    reason = match.group("reason").strip().rstrip(".!?,").strip()
+    reason = re.sub(r"[\s,]+(?:please|thanks|thank\s+you)$", "", reason, flags=re.IGNORECASE)
+    reason = reason.strip().rstrip(".!?,").strip()
+    if not reason or _NOT_A_REASON_RE.match(reason):
+        return None
+    return reason
+
+
+# A caller who opens with what's wrong: "I hurt my knee playing soccer and
+# need to see someone", "My back has been killing me", "I need a refill".
+# Keyed on health words, so "Hi, I'm Jordan" or "I'm calling back" is not a
+# reason; the booking clause is dropped from what's recorded.
+_HEALTH_CUE_RE = re.compile(
+    r"\b(?:hurts?|hurting|pain(?:s|ful)?|ach(?:e|es|ing|y)|sore|injur\w*|sprain\w*|broke|broken"
+    r"|fractur\w*|rash(?:es)?|fevers?|cough\w*|a\s+cold|flu|sick|nause\w*|vomit\w*|dizz\w*"
+    r"|headaches?|migraines?|swell\w*|swollen|infect\w*|itch\w*|bleed\w*|bruis\w*|allerg\w*"
+    r"|asthma|diabet\w*|blood\s+pressure|cholesterol|anxiety|depress\w*|insomnia"
+    r"|can'?t\s+sleep|check-?ups?|physical|follow-?up|refills?|prescriptions?|vaccin\w*"
+    r"|lump|mole|wound|stitches|killing\s+me|bothering\s+me"
+    r"|my\s+(?:\w+\s+)?(?:knee|back|neck|shoulder|ankle|wrist|elbow|hip|foot|feet|leg|arm|hand"
+    r"|ear|eye|throat|stomach|skin|tooth|teeth|head|chest))\b",
+    re.IGNORECASE,
+)
+_CALLING_ABOUT_RE = re.compile(
+    r"^(?:i'?m|i\s+am)\s+calling\s+(?:because|about|since|for)\s+|^(?:i'?d|i\s+would)\s+like"
+    r"\s+to\s+(?:book|schedule|make|get|set\s+up)\s+|^(?:i\s+)?(?:need|want)\s+to\s+(?:book"
+    r"|schedule|make|get|set\s+up)\s+",
+    re.IGNORECASE,
+)
+_BOOKING_CLAUSE_RE = re.compile(
+    r"[\s,]*(?:,|\band\b|\bso\b)\s*(?:i\s+)?(?:(?:would|'d)\s+like|want(?:ed)?|need(?:ed)?"
+    r"|have)\s+to\s+(?:see|book|make|schedule|get|come|set\s+up)\b.*$"
+    r"|[\s,]*(?:,|\band\b|\bso\b)\s*(?:can|could)\s+(?:i|you|someone)\b.*$",
+    re.IGNORECASE,
+)
+_MAX_STATED_REASON_WORDS = 20
+
+
+def _reason_from_statement(transcript: str) -> str | None:
+    text = _strip_leading_filler(transcript)
+    if not text or is_offscript_question(transcript) or not _HEALTH_CUE_RE.search(text):
+        return None
+    reason = _BOOKING_CLAUSE_RE.sub("", _CALLING_ABOUT_RE.sub("", text, count=1))
+    reason = reason.strip().rstrip(".!?,").strip()
+    if not reason or len(reason.split()) > _MAX_STATED_REASON_WORDS:
+        return None
+    return reason
+
+
+# Callers rarely answer "What is your full name?" with the bare name: they say
+# "My name is Jordan Rivera" or "It's Jordan Rivera". Strip that lead-in (and
+# filler such as "sure," or "um") so the appointment record holds the name.
+_NAME_LEAD_IN_RE = re.compile(
+    r"^(?:(?:hi|hello|hey|yes|yeah|yep|sure|ok|okay|um|uh)[\s,.!]+)*"
+    r"(?:(?:(?:my|the)\s+(?:full\s+)?name\s+is|my\s+name's|name's|name\s+is"
+    r"|it's|it\s+is|this\s+is|i'm|i\s+am|call\s+me)\b[\s,:]*)?",
+    re.IGNORECASE,
+)
+
+
+def _extract_patient_name(transcript: str) -> str:
+    name = _NAME_LEAD_IN_RE.sub("", transcript.strip(), count=1)
+    name = name.strip().rstrip(".!?,").strip()
+    # Never store an empty name: fall back to what the caller said.
+    return name or transcript.strip()
 
 
 # Correction language at IDENTITY/DEMOGRAPHICS/INSURANCE/READBACK → handoff.
@@ -663,16 +814,60 @@ def _is_correction(transcript: str) -> bool:
     return bool(_RE_CORRECTION.search(transcript))
 
 
-# Off-script clinic question detector for INSURANCE state.
-# Keys ONLY on interrogative starters (do/does/are/is/can/will/should/how/
-# when/where/what/why) - NOT a bare "?". This way "Aetna?" still routes
-# through check_network_status (punctuation is stripped by the normalizer)
-# and "Do you take walk-ins?" hands off to staff.
-_QUESTION_RE = re.compile(
-    r"^(do|does|are|is|can|will|should|how|when|where|what|why)\b",
+# Off-script question detector. Keys on how a question STARTS, never on a
+# bare "?": "Aetna?" and "Foot pain?" are uncertain answers. A wh-word counts
+# only when a question follows it ("When are you open", not "When I walk my
+# knee hurts"), and an auxiliary only when a pronoun or determiner follows it
+# ("Will you...", not the name "Will Smith"; "Can't sleep" is not "Can").
+_WH_QUESTION_RE = re.compile(
+    r"^(?:which\b|(?:what|when|where|who|how|why)(?:['’]s\b|s\b|\s+(?:is|are|am|was|were|do"
+    r"|does|did|can|could|will|would|should|about|kind|type|sort|time|times|day|days"
+    r"|hours?|long|much|many|far|early|late|soon|often)\b))"
+    # "What medication should I use", "Which doctor do you recommend"
+    # (not "is"/"are": "What hurts is my knee" is an answer)
+    r"|^(?:what|which)\s+\w+(?:\s+\w+)?\s+(?:should|do|does|did|can|could|will|would)"
+    r"\s+(?:i|you|we|it|they|my|your|the)\b",
+    re.IGNORECASE,
+)
+_AUX_QUESTION_RE = re.compile(
+    r"^(?:do|does|did|are|is|can|could|will|would|may|should|have|has)\b(?!['’])"
+    r"(?:\s+(?:you|y'all|ya|we|i|it|there|they|the|your|this|that|these|those|any"
+    r"|anyone|anybody|someone|somebody|a|an|my|our)\b|.*\?\s*$)",
     re.IGNORECASE,
 )
 
 
-def _looks_like_question(transcript: str) -> bool:
-    return bool(_QUESTION_RE.search(transcript.strip()))
+def is_offscript_question(transcript: str) -> bool:
+    """True when the caller asked a question instead of answering one."""
+    # Keep the trailing "?" (_strip_leading_filler drops it): a typed
+    # "Does insurance cover this?" is a question even without a pronoun.
+    text = _LEADING_FILLER_RE.sub("", transcript.strip() + " ").strip()
+    return bool(_WH_QUESTION_RE.search(text) or _AUX_QUESTION_RE.search(text))
+
+
+_looks_like_question = is_offscript_question
+
+
+# A question that also says why the caller is calling: "Can you help me with
+# my migraines?", "Do you treat back pain?", "Do you see patients for acne?"
+_REASON_QUESTION_RE = re.compile(
+    r"^(?:can|could|would|do|does)\s+(?:you|y'all|the\s+doctors?|your\s+doctors?|anyone)"
+    r"\s+(?:help(?:\s+(?:me|us))?\s+(?:with|for)|treat|see\s+(?:patients|people|someone|me)?"
+    r"\s*(?:for|about|with)|look\s+at|take\s+care\s+of|do\s+anything\s+(?:for|about)"
+    r"|diagnose|examine|check\s+out)"
+    r"\s+(?P<reason>.+)$",
+    re.IGNORECASE,
+)
+
+
+def _reason_from_question(transcript: str) -> str | None:
+    text = _strip_leading_filler(transcript) or transcript.strip()
+    match = _REASON_QUESTION_RE.search(text)
+    if not match:
+        return None
+    reason = match.group("reason").strip().rstrip(".!?,").strip()
+    reason = re.sub(r"[\s,]+(?:please|thanks|thank\s+you)$", "", reason, flags=re.IGNORECASE)
+    reason = reason.strip().rstrip(".!?,").strip()
+    if not reason or _NOT_A_REASON_RE.match(reason):
+        return None
+    return reason

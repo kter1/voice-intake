@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 MAKEFILE = Path("Makefile")
@@ -24,6 +27,11 @@ def _target_block(name: str) -> str:
             next_target = line_start
             break
     return text[start:next_target]
+
+
+def _prerequisites(name: str) -> str:
+    """The target's own line: what it depends on, not its recipe or comments."""
+    return _target_block(name).splitlines()[0]
 
 
 def test_existing_dev_targets_are_preserved():
@@ -74,16 +82,28 @@ def test_demo_target_enables_rag_with_seed_path():
     assert ".chroma-demo/" in block
 
 
-def test_demo_local_target_uses_ollama_and_seeded_rag():
+def test_demo_local_target_scripts_steps_and_lets_ollama_word_replies():
+    # An 8B local model stalled when it drove the whole call, so demo-local
+    # runs the scripted router and uses the model only for the replies'
+    # wording and for answers from the demo practice facts.
     block = _target_block("demo-local")
 
+    assert "DEMO_ROUTER=true" in block
+    assert "NATURAL_REPLIES=true" in block
     assert "LLM_PROVIDER=ollama" in block
-    assert "LLM_PROMPT_PROFILE=demo" in block
-    assert "MOCK_LLM=false" in block
-    assert "DEMO_ROUTER=false" in block
-    assert "MOCK_RAG=false" in block
-    assert "RAG_SEED_PATH=" in block
-    assert ".chroma-demo/" in block
+    assert "OLLAMA_MODEL='$(OLLAMA_MODEL)'" in block
+    assert "RAG_SEED_PATH='data/rag_seed/demo_practice'" in block
+
+
+def test_demo_local_installs_the_neural_voice():
+    assert "install-voice" in _prerequisites("demo-local")
+
+
+def test_voice_downloads_are_checksum_verified():
+    text = _makefile()
+    for name in ("kokoro-v1.0.int8.onnx", "kokoro-v1.0.onnx", "voices-v1.0.bin"):
+        assert re.search(rf"^SHA256_{re.escape(name)} := [0-9a-f]{{64}}$", text, re.MULTILINE)
+    assert "shasum -a 256 -c" in text
 
 
 def test_demo_local_target_does_not_require_env():
@@ -132,3 +152,63 @@ def test_public_makefile_and_readme_do_not_use_recruiter_wording():
     public_text = _makefile() + "\n" + Path("README.md").read_text(encoding="utf-8")
 
     assert "recruiter" not in public_text.lower()
+
+
+# ── Environment contract ──────────────────────────────────────────────────────
+# The system python3 drifts (Homebrew moved it to 3.15, which chromadb's
+# onnxruntime has no wheels for), so every Python command must go through the
+# project virtualenv pinned to 3.13.
+
+
+def test_install_uses_project_venv_not_system_pip():
+    text = _makefile()
+
+    assert "--break-system-packages" not in text
+    assert "pip3 install" not in text
+    assert "PYTHON ?= python3.13" in text
+    assert "$(PY) -m pip install" in text
+
+
+def test_test_target_runs_pytest_from_venv():
+    block = _target_block("test")
+
+    assert "$(PY) -m pytest" in block
+    assert "python3 -m pytest" not in block
+
+
+@pytest.mark.parametrize("target", ["demo", "demo-local", "dev", "dev-real", "dev-ollama"])
+def test_run_targets_use_supervised_launcher(target):
+    block = _target_block(target)
+
+    # The launcher waits for the backend and stops it on exit; a bare
+    # `uvicorn ... &` leaves an orphaned server holding :8000.
+    assert "$(RUN_STACK)" in block
+    assert "uvicorn" not in block
+
+
+def test_ollama_targets_let_the_launcher_manage_ollama():
+    # demo-local must always come up: without Ollama it runs with the scripted
+    # wording. dev-ollama is pointless without the model, so it stops.
+    assert "OLLAMA=optional" in _target_block("demo-local")
+    assert "OLLAMA=required" in _target_block("dev-ollama")
+    for target in ("demo", "dev", "dev-real"):
+        assert "OLLAMA=" not in _target_block(target)
+
+
+def test_launcher_is_valid_shell():
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run-stack.sh"
+    result = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("target", ["demo", "dev-real", "test"])
+def test_rag_targets_install_rag_extra(target):
+    # These run real RAG (or the full test suite, which exercises ChromaDB).
+    assert "install-rag" in _target_block(target)
+
+
+@pytest.mark.parametrize("target", ["dev", "dev-ollama", "demo-local"])
+def test_scripted_targets_skip_rag_extra(target):
+    # MOCK_RAG=true paths stay on the quick install (no torch download).
+    assert "MOCK_RAG=true" in _makefile()
+    assert "install-rag" not in _prerequisites(target)

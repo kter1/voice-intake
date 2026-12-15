@@ -31,6 +31,23 @@ class Settings(BaseSettings):
     # consent gates and enters at OPENING (used by the public scheduling demo,
     # which is not actually recording calls).  Independent of demo_router.
     policy_profile: Literal["default", "demo"] = "default"
+    # With DEMO_ROUTER: let the local Ollama model word the script's replies
+    # (a short acknowledgment, answers to off-script questions from the
+    # practice facts). The router still decides every step; any model line
+    # that is slow or fails its checks is dropped for the script wording.
+    natural_replies: bool = False
+    reply_timeout_seconds: float = 8.0
+    # How long Ollama keeps the reply model loaded after a reply. A negative
+    # duration such as "-1m" means "until told otherwise" (make demo-local).
+    reply_model_keep_alive: str = "30m"
+    # Neural voice for the browser demo (Kokoro, `make install-voice`). Used
+    # automatically when its files are present; TTS_ENABLED=false turns it off.
+    tts_enabled: bool = True
+    tts_model_dir: str = "models/kokoro"
+    # The int8 model is about twice as fast on a laptop CPU as the full
+    # kokoro-v1.0.onnx, which `make install-voice KOKORO_MODEL=...` can fetch.
+    tts_model_file: str = "kokoro-v1.0.int8.onnx"
+    tts_voice: str = "af_heart"
     llm_chat_completions_path: str = "/v1/chat/completions"
     llm_timeout_seconds: float = 8.0
     llm_max_retries: int = 3
