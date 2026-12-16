@@ -89,15 +89,24 @@ interruptible sleep 30 || true
 
 
 @pytest.mark.parametrize("answers", [True, False], ids=["answering", "stuck"])
-def test_a_port_held_by_a_stuck_server_is_not_free(answers):
+def test_a_port_is_free_only_if_a_server_can_start_on_it(answers):
     """A server stuck while starting holds its port but doesn't answer on it.
-    Calling that port free made the new backend crash with "in use"."""
+    Calling that port free made the new backend crash with "in use" on macOS.
+    Linux lets a new server take such a port, so there it really is free."""
     with socket.socket() as held:
         held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         held.bind(("127.0.0.1", 0))
         if answers:
             held.listen()
         port = held.getsockname()[1]
+        with socket.socket() as new:  # starts the way uvicorn does
+            new.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                new.bind(("127.0.0.1", port))
+                new.listen()
+                can_start = True
+            except OSError:
+                can_start = False
         script = f"""
 set -euo pipefail
 PY="{sys.executable}"
@@ -106,7 +115,12 @@ if port_in_use {port}; then echo in use; else echo free; fi
 if command -v lsof >/dev/null 2>&1; then port_holders {port}; else echo {os.getpid()}; fi
 """
         run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
-    assert run.stdout.split("\n")[:2] == ["in use", str(os.getpid())], run.stderr
+    if answers or sys.platform == "darwin":
+        assert not can_start
+    answer, holder = run.stdout.split("\n")[:2]
+    assert answer == ("free" if can_start else "in use"), run.stderr
+    if not can_start:
+        assert holder == str(os.getpid())
 
 
 def test_launcher_waits_on_the_open_health_check():

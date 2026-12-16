@@ -67,7 +67,8 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
                 sys.exit(0)
     except OSError:
         pass
-# A server stuck while starting holds its port without answering on it.
+# A server stuck while starting holds its port without answering on it. macOS
+# refuses such a port to a new server; Linux allows it, so there it is free.
 for family, host in (
     (socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0"),
     (socket.AF_INET6, "::1"), (socket.AF_INET6, "::"),
