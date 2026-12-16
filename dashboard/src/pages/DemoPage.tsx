@@ -215,6 +215,7 @@ export function DemoPage() {
   // Hands-free turn-taking: once the caller talks to the assistant, the mic
   // reopens by itself after each spoken reply, like a phone call.
   const [listenRequest, setListenRequest] = useState(0);
+  const [callNumber, setCallNumber] = useState(0);
   const lastInputRef = useRef<TranscriptSource | null>(null);
   const [callStarted, setCallStarted] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -282,6 +283,13 @@ export function DemoPage() {
 
   async function startSession() {
     interruptSpeech();
+    // A new call starts with the microphone closed, even if it was open when
+    // the last one ended: a fresh panel drops what the old one was hearing.
+    // "Start the call" comes back to go hands-free again.
+    lastInputRef.current = null;
+    setCallStarted(false);
+    setListenRequest(0);
+    setCallNumber((n) => n + 1);
     const requestId = ++sessionRequestId.current;
     setLoading(true);
     setError(null);
@@ -526,6 +534,7 @@ export function DemoPage() {
           {!isFinal ? (
             <div className="border-t bg-white rounded-xl p-3 shadow-sm">
               <VoiceInputPanel
+                key={callNumber}
                 onTranscript={handleTranscript}
                 disabled={loading || !session}
                 listenRequest={listenRequest}

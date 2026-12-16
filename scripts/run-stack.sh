@@ -126,20 +126,39 @@ any_alive() {
 
 # Stop $1 and everything it started, giving them $2 tenths of a second (default
 # 5 s) to finish cleanly. uvicorn --reload serves from a child process, which
-# would outlive its parent if only the parent were killed.
+# would outlive its parent if only the parent were killed. Returns once all of
+# them are gone, or 1 if some are still there 5 s after being killed.
 stop_pid() {
   local i=0 pid tree
   tree="$1 $(descendants "$1" | tr '\n' ' ')"
   kill "$1" 2>/dev/null || true
   # shellcheck disable=SC2086  # a list of PIDs
   while any_alive $tree && [ "$i" -lt "${2:-50}" ]; do sleep 0.1; i=$((i + 1)); done
+  # shellcheck disable=SC2086
+  any_alive $tree || return 0
+  # Include anything started since the first look.
+  tree="$tree $(for pid in $tree; do descendants "$pid"; done | tr '\n' ' ')"
   for pid in $tree; do kill -9 "$pid" 2>/dev/null || true; done
+  i=0
+  # shellcheck disable=SC2086
+  while any_alive $tree; do
+    if [ "$i" -ge 50 ]; then return 1; fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  return 0
 }
 
-# True if the server on port $1 is process $2 (or if that can't be checked).
+# True if the server on port $1 is process $2 or one it started (or if that
+# can't be checked).
 served_by() {
   command -v lsof >/dev/null 2>&1 || return 0
-  lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | grep -qx "$2"
+  local listeners pid
+  listeners="$(lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null || true)"
+  for pid in "$2" $(descendants "$2"); do
+    if printf '%s\n' "$listeners" | grep -qx "$pid"; then return 0; fi
+  done
+  return 1
 }
 
 # The PID saved in .run/$1, if that process is still the one we started:
@@ -175,7 +194,7 @@ claim_port() {
       if ours "$pid"; then
         [ -n "$stopped" ] || say "Stopping a server left over from an earlier run (port $port)..." >&2
         stopped=1
-        stop_pid "$pid"
+        stop_pid "$pid" || true
       fi
     done
     if [ -n "$stopped" ]; then
@@ -195,7 +214,7 @@ helper_pid=""
 release_model=""
 cleanup() {
   trap - EXIT INT TERM
-  local pid running=""
+  local pid running="" stuck=""
   for pid in "$helper_pid" "$dashboard_pid" "$backend_pid" "$ollama_pid"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then running=1; fi
   done
@@ -203,7 +222,7 @@ cleanup() {
     echo ""
     say "Stopping..."
     for pid in "$helper_pid" "$dashboard_pid" "$backend_pid" "$ollama_pid"; do
-      if [ -n "$pid" ]; then stop_pid "$pid"; fi
+      if [ -n "$pid" ]; then stop_pid "$pid" || stuck=1; fi
     done
   fi
   # These also apply when startup failed before any server was running.
@@ -215,7 +234,12 @@ cleanup() {
     curl -sf -m 5 -o /dev/null "$OLLAMA_URL/api/generate" \
       -d "{\"model\":\"$OLLAMA_MODEL\",\"keep_alive\":\"5m\"}" 2>/dev/null || true
   fi
-  if [ -n "$running" ]; then say "Stopped. Run the same command to start again."; fi
+  if [ -n "$stuck" ]; then
+    say "Part of the demo has not shut down yet. Running the same command again is"
+    say "fine. If it does not start, restart your computer first."
+  elif [ -n "$running" ]; then
+    say "Stopped. Run the same command to start again."
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -237,7 +261,7 @@ interruptible() {
 previous="$(saved_pid launcher.pid scripts/run-stack.sh)"
 if [ -n "$previous" ] && [ "$previous" != "$$" ]; then
   say "The demo is already running in another window. Restarting it here..."
-  stop_pid "$previous" 300
+  stop_pid "$previous" 300 || true
 fi
 echo "$$" >"$RUN_DIR/launcher.pid"
 
@@ -288,12 +312,71 @@ EOF
   OLLAMA_MODEL="${model:-llama3.1:8b}"
 }
 
+# Start an Ollama of our own ($1, with the models in $2) and leave OLLAMA_URL
+# pointing at it. Another checkout starting at the same moment can take the port
+# first. Its Ollama would then answer on it, and would stop when that checkout
+# does, so an answer counts only if it comes from ours.
+start_private_ollama() {
+  local from=11435 port url waited
+  for _ in 1 2 3 4 5; do
+    port="$(free_port "$from")"
+    if [ -z "$port" ]; then break; fi
+    url="http://127.0.0.1:$port"
+    OLLAMA_HOST="127.0.0.1:$port" OLLAMA_MODELS="$2" OLLAMA_KEEP_ALIVE=-1 \
+      "$1" serve >"$RUN_DIR/ollama.log" 2>&1 &
+    ollama_pid=$!
+    echo "$ollama_pid" >"$RUN_DIR/ollama.pid"
+    echo "$port" >"$RUN_DIR/ollama.port"
+    waited=0
+    while :; do
+      if ! kill -0 "$ollama_pid" 2>/dev/null; then
+        ollama_pid=""
+        if grep -qsi "address already in use" "$RUN_DIR/ollama.log"; then
+          break
+        fi
+        if grep -qs "operation not permitted" "$RUN_DIR/ollama.log"; then
+          OLLAMA_PROBLEM="macOS did not let $(app_name) read the Ollama models folder ($2)."
+          OLLAMA_FIX="1. Open System Settings > Privacy & Security > Files & Folders.
+  2. Find $(app_name) and turn on \"Removable Volumes\".
+  3. Quit $(app_name) completely, open it again, and run this command again."
+        else
+          OLLAMA_PROBLEM="Ollama stopped while starting. Its log is in .run/ollama.log"
+          OLLAMA_FIX="1. Open the Ollama app once (it may need to finish an update), then quit it.
+  2. Run this command again."
+        fi
+        return 1
+      fi
+      if http_ok "$url/api/tags"; then
+        if served_by "$port" "$ollama_pid"; then
+          OLLAMA_URL="$url"
+          return 0
+        fi
+        stop_pid "$ollama_pid" || true
+        ollama_pid=""
+        break
+      fi
+      if [ "$waited" -ge 60 ]; then
+        OLLAMA_PROBLEM="Ollama did not answer within 60 seconds. Its log is in .run/ollama.log"
+        OLLAMA_FIX="1. Run this command again."
+        return 1
+      fi
+      sleep 1
+      waited=$((waited + 1))
+    done
+    from=$((port + 1))
+  done
+  OLLAMA_PROBLEM="Ollama could not get a port of its own (it tried from 11435 up)."
+  OLLAMA_FIX="1. Restart your computer.
+  2. Run this command again."
+  return 1
+}
+
 # Leaves OLLAMA_URL pointing at a working Ollama with the model loaded, or
 # sets OLLAMA_PROBLEM (one line) and OLLAMA_FIX (numbered steps), returns 1.
 OLLAMA_PROBLEM=""
 OLLAMA_FIX=""
 ensure_ollama() {
-  local bin dir volume waited port private="" leftover
+  local bin dir volume port private="" leftover
   bin="$(ollama_bin)"
   # One this checkout started in a run that crashed. An Ollama on :11435 that is
   # not ours may belong to another checkout, which stops it when it exits.
@@ -305,13 +388,13 @@ ensure_ollama() {
 
   if http_ok "$OLLAMA_URL/api/tags"; then
     say "Using the Ollama already running at $OLLAMA_URL."
-    if [ -n "$leftover" ] && [ "$private" != "$OLLAMA_URL" ]; then stop_pid "$leftover"; fi
-  elif [ -n "$private" ] && http_ok "$private/api/tags"; then
+    if [ -n "$leftover" ] && [ "$private" != "$OLLAMA_URL" ]; then stop_pid "$leftover" || true; fi
+  elif [ -n "$private" ] && http_ok "$private/api/tags" && served_by "$port" "$leftover"; then
     OLLAMA_URL="$private"
     ollama_pid="$leftover"
     say "Using the Ollama left running by an earlier run at $OLLAMA_URL."
   else
-    if [ -n "$leftover" ]; then stop_pid "$leftover"; fi
+    if [ -n "$leftover" ]; then stop_pid "$leftover" || true; fi
     if [ -z "$bin" ]; then
       OLLAMA_PROBLEM="Ollama is not installed."
       OLLAMA_FIX="1. Install it:  brew install --cask ollama
@@ -331,47 +414,10 @@ ensure_ollama() {
         fi
         ;;
     esac
-    port="$(free_port 11435)"
-    if [ -z "$port" ]; then
-      OLLAMA_PROBLEM="Every port from 11435 to 11455 is in use, so Ollama can't start."
-      OLLAMA_FIX="1. Restart your computer.
-  2. Run this command again."
-      return 1
-    fi
-    private="http://127.0.0.1:$port"
     mkdir -p "$dir" 2>/dev/null || true
     say "Starting Ollama (models in $dir)..."
     say "If macOS asks to allow access to a removable volume, click Allow."
-    OLLAMA_HOST="127.0.0.1:$port" OLLAMA_MODELS="$dir" OLLAMA_KEEP_ALIVE=-1 \
-      "$bin" serve >"$RUN_DIR/ollama.log" 2>&1 &
-    ollama_pid=$!
-    echo "$ollama_pid" >"$RUN_DIR/ollama.pid"
-    echo "$port" >"$RUN_DIR/ollama.port"
-    waited=0
-    until http_ok "$private/api/tags"; do
-      if ! kill -0 "$ollama_pid" 2>/dev/null; then
-        ollama_pid=""
-        if grep -qs "operation not permitted" "$RUN_DIR/ollama.log"; then
-          OLLAMA_PROBLEM="macOS did not let $(app_name) read the Ollama models folder ($dir)."
-          OLLAMA_FIX="1. Open System Settings > Privacy & Security > Files & Folders.
-  2. Find $(app_name) and turn on \"Removable Volumes\".
-  3. Quit $(app_name) completely, open it again, and run this command again."
-        else
-          OLLAMA_PROBLEM="Ollama stopped while starting. Its log is in .run/ollama.log"
-          OLLAMA_FIX="1. Open the Ollama app once (it may need to finish an update), then quit it.
-  2. Run this command again."
-        fi
-        return 1
-      fi
-      if [ "$waited" -ge 60 ]; then
-        OLLAMA_PROBLEM="Ollama did not answer within 60 seconds. Its log is in .run/ollama.log"
-        OLLAMA_FIX="1. Run this command again."
-        return 1
-      fi
-      sleep 1
-      waited=$((waited + 1))
-    done
-    OLLAMA_URL="$private"
+    start_private_ollama "$bin" "$dir" || return 1
   fi
 
   if ! has_model "$OLLAMA_URL"; then
@@ -415,7 +461,7 @@ if [ -n "$OLLAMA_MODE" ]; then
     release_model=1
     AI_STATUS="AI model: $OLLAMA_MODEL is loaded and ready."
   else
-    if [ -n "$ollama_pid" ]; then stop_pid "$ollama_pid"; ollama_pid=""; fi
+    if [ -n "$ollama_pid" ]; then stop_pid "$ollama_pid" || true; ollama_pid=""; fi
     echo ""
     rule
     if [ "$OLLAMA_MODE" = "required" ]; then

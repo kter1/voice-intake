@@ -25,7 +25,7 @@ from voice_intake.api.schemas.turn import (
     VoiceActionSchema,
 )
 from voice_intake.config import Settings
-from voice_intake.db import SQLAuditStore
+from voice_intake.db import SQLAuditStore, TurnRecords
 from voice_intake.knowledge.retrieval import KnowledgeRetriever
 from voice_intake.llm.dispatch import propose_next_action
 from voice_intake.models import CallSession, CallState, Speaker, VoiceTurn, utc_now
@@ -316,6 +316,10 @@ async def submit_turn(
         session = latest
         orchestrator._reject_counts = store.load_reject_counts(session_id)
     expected = (session.current_state, session.mode)
+    # Held until the result is saved: if a supervisor takes over in between,
+    # the audit trail must not say something was spoken that never was.
+    records = TurnRecords(store)
+    orchestrator.audit_store = records
 
     if proposal is None:
         validation_start = validation_start or time.perf_counter()
@@ -331,7 +335,10 @@ async def submit_turn(
             hold_action = orchestrator.handle_model_timeout_grace(session)
             persistence_start = time.perf_counter()
             if not store.save_session(
-                session, reject_counts=orchestrator._reject_counts, expected=expected
+                session,
+                reject_counts=orchestrator._reject_counts,
+                expected=expected,
+                records=records.held,
             ):
                 return _superseded_response(store, session_id, turn_id)
             persistence_end = time.perf_counter()
@@ -369,7 +376,9 @@ async def submit_turn(
         # MODEL_TIMEOUT audit event.
         orchestrator.handle_model_timeout(session, buffered_audio_ref=None)
         persistence_start = persistence_start or time.perf_counter()
-        store.save_session(session, reject_counts=orchestrator._reject_counts)
+        store.save_session(
+            session, reject_counts=orchestrator._reject_counts, records=records.held
+        )
         persistence_end = time.perf_counter()
 
         # Log latency breakdown
@@ -419,7 +428,10 @@ async def submit_turn(
     # over in the last few milliseconds.
     persistence_start = time.perf_counter()
     saved = store.save_session(
-        session, reject_counts=orchestrator._reject_counts, expected=expected
+        session,
+        reject_counts=orchestrator._reject_counts,
+        expected=expected,
+        records=records.held,
     )
     persistence_end = time.perf_counter()
 

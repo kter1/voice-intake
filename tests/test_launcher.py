@@ -5,10 +5,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,8 +66,85 @@ stop_pid "$pid" 5
         ["bash", "-c", script], env={**os.environ, "PARENT": parent}, timeout=30,
         stderr=subprocess.DEVNULL,
     )
-    time.sleep(0.2)
     assert not _alive(int(pid_file.read_text()))
+
+
+def test_stopped_means_gone():
+    """The kill signal is only a request: wait until the process has ended, and
+    say so if it doesn't. ("slow" ends 1 s after being killed, "stuck" never.)"""
+    script = f"""
+set -euo pipefail
+{_functions("descendants", "any_alive", "stop_pid")}
+kill() {{
+  if [ "$1" != "-9" ]; then builtin kill "$@"; return; fi
+  if [ "$mode" = slow ]; then ( sleep 1; builtin kill -9 "$2" ) & fi
+}}
+for mode in slow stuck; do
+  "{sys.executable}" -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print("up", flush=True); time.sleep(30)' >"$UP" &
+  pid=$!
+  while [ ! -s "$UP" ]; do sleep 0.1; done
+  if stop_pid "$pid" 2; then result=stopped; else result="not stopped"; fi
+  if builtin kill -0 "$pid" 2>/dev/null; then echo "$mode: $result, alive"; else echo "$mode: $result, gone"; fi
+  builtin kill -9 "$pid" 2>/dev/null || true
+  : >"$UP"
+done
+"""
+    with tempfile.NamedTemporaryFile() as up:
+        run = subprocess.run(
+            ["bash", "-c", script], env={**os.environ, "UP": up.name},
+            capture_output=True, text=True, timeout=60,
+        )
+    assert run.stdout.splitlines() == ["slow: stopped, gone", "stuck: not stopped, alive"], run.stderr
+
+
+@pytest.mark.parametrize("own_fails", ["at once", "late"])
+def test_another_checkouts_ollama_is_never_adopted(tmp_path, ollama, own_fails):
+    """Two checkouts starting together can pick the same port. The one that loses
+    it sees the other's Ollama answer there, and must move to the next port."""
+    if shutil.which("lsof") is None:
+        pytest.skip("needs lsof to tell whose server it is")
+    (tmp_path / "ollama.py").write_text(f"""
+import os, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+host, port = os.environ["OLLAMA_HOST"].split(":")
+HTTPServer.allow_reuse_address = HTTPServer.allow_reuse_port = False  # like Ollama
+try:
+    server = HTTPServer((host, int(port)), H)
+except OSError:
+    time.sleep({30 if own_fails == "late" else 0})
+    sys.exit("Error: listen tcp: bind: address already in use")
+server.serve_forever()
+""")
+    fake = tmp_path / "ollama"
+    fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{tmp_path}/ollama.py"\n')
+    fake.chmod(0o755)
+    script = f"""
+set -euo pipefail
+PY="{sys.executable}"; RUN_DIR="{tmp_path}"; OLLAMA_URL=""; OLLAMA_PROBLEM=""; ollama_pid=""
+http_ok() {{ curl -sf -m 3 -o /dev/null "$1" 2>/dev/null; }}
+{_functions("port_in_use", "descendants", "any_alive", "stop_pid", "served_by", "start_private_ollama")}
+app_name() {{ echo Terminal; }}
+# The other checkout takes the first port just after it was seen to be free.
+free_port() {{
+  local port="$1"
+  if [ "$port" = 11435 ]; then echo {ollama.server_port}; return 0; fi
+  while port_in_use "$port"; do port=$((port + 1)); done
+  echo "$port"
+}}
+if start_private_ollama "{fake}" "{tmp_path}"; then
+  port="${{OLLAMA_URL##*:}}"
+  if served_by "$port" "$ollama_pid"; then echo "ours on $port"; fi
+  stop_pid "$ollama_pid"
+else
+  echo "$OLLAMA_PROBLEM"
+fi
+"""
+    run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+    assert run.stdout.startswith("ours on "), run.stdout + run.stderr
+    assert run.stdout.split()[-1] != str(ollama.server_port)
 
 
 def test_a_long_step_is_interrupted_at_once():
@@ -140,13 +219,18 @@ def ollama():
     """A fake Ollama whose /api/pull sends ``server.events``."""
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers["Content-Length"]))
             self.send_response(200)
             self.end_headers()
             try:
                 for event in self.server.events():
-                    self.wfile.write(json.dumps(event).encode() + b"\n")
+                    raw = event if isinstance(event, bytes) else json.dumps(event).encode() + b"\n"
+                    self.wfile.write(raw)
                     self.wfile.flush()
             except OSError:
                 pass
@@ -181,21 +265,23 @@ def test_slow_pull_that_keeps_moving_is_not_cut_off(ollama):
     assert pull_model.pull(ollama.url, "m", 0.4) is None
 
 
-def test_pull_gives_up_when_nothing_moves(ollama):
-    def repeats():
-        while True:
+@pytest.mark.parametrize(
+    "repeated",
+    [{"status": "pulling", "total": 9, "completed": 3}, b"\n", b" ", None],
+    ids=["same progress", "blank lines", "half a line", "silence"],
+)
+def test_pull_gives_up_when_nothing_moves(ollama, repeated):
+    def events():
+        yield {"status": "pulling", "total": 9, "completed": 3}
+        for _ in range(60):
             time.sleep(0.05)
-            yield {"status": "pulling", "total": 9, "completed": 3}
+            if repeated is not None:
+                yield repeated
 
-    ollama.events = repeats
+    ollama.events = events
+    started = time.monotonic()
     assert "no progress" in pull_model.pull(ollama.url, "m", 0.4)
-
-    def silence():
-        yield {"status": "pulling"}
-        time.sleep(3)
-
-    ollama.events = silence
-    assert "no answer" in pull_model.pull(ollama.url, "m", 0.4)
+    assert time.monotonic() - started < 2
 
 
 def test_pull_reports_errors(ollama):

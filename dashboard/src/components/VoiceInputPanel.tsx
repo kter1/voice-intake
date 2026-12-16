@@ -78,6 +78,7 @@ export function VoiceInputPanel({
   useEffect(() => {
     return () => {
       clearPauseTimer();
+      shouldSubmitOnEndRef.current = false; // the end is reported after the abort
       recognitionRef.current?.abort();
     };
   }, []);

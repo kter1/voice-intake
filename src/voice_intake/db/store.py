@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from typing import TypeVar
+
 from sqlalchemy import update
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import IntegrityError
@@ -33,6 +36,39 @@ from .models_orm import (
 )
 
 
+T = TypeVar("T")
+TurnRecord = ModelProposal | ValidatorResult | PolicyDecision | AuditEvent
+
+
+class TurnRecords:
+    """Stands in for the store while a turn is decided, holding its records.
+
+    Pass ``held`` to ``save_session`` to write them together with the result.
+    A turn that turns out to be out of date then leaves no trace of an action
+    the caller never heard. Everything else goes to the real store.
+    """
+
+    def __init__(self, store: SQLAuditStore) -> None:
+        self._store = store
+        self.held: list[TurnRecord] = []
+
+    def record_proposal(self, proposal: ModelProposal) -> None:
+        self.held.append(proposal)
+
+    def record_validator_result(self, result: ValidatorResult) -> None:
+        self.held.append(result)
+
+    def record_policy_decision(self, decision: object) -> None:
+        if isinstance(decision, PolicyDecision):
+            self.held.append(decision)
+
+    def record_audit_event(self, event: AuditEvent) -> None:
+        self.held.append(event)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._store, name)
+
+
 class SQLAuditStore:
     def __init__(self, session_factory: sessionmaker[Session], *, hmac_secret: str) -> None:
         self._factory = session_factory
@@ -45,42 +81,18 @@ class SQLAuditStore:
     # ── AuditStore Protocol methods (mirror InMemoryAuditStore) ──────────────
 
     def record_proposal(self, proposal: ModelProposal) -> None:
-        with self._session() as db:
-            row = ModelProposalORM.from_domain(
-                session_id=proposal.session_id or "",
-                proposal=proposal,
-            )
-            db.merge(row)
-            db.commit()
+        self._record(proposal)
 
     def record_validator_result(self, result: ValidatorResult) -> None:
-        with self._session() as db:
-            db.merge(ValidatorResultORM.from_domain(result))
-            db.commit()
+        self._record(result)
 
     def record_policy_decision(self, decision: object) -> None:
         if not isinstance(decision, PolicyDecision):
             return
-        with self._session() as db:
-            db.merge(PolicyDecisionORM.from_domain(decision))
-            db.commit()
+        self._record(decision)
 
     def record_audit_event(self, event: AuditEvent) -> None:
-        attempts = 0
-        while True:
-            attempts += 1
-            with self._session() as db:
-                try:
-                    previous_hash, next_index = self._latest_chain_tip(db, event.session_id)
-                    event.chain_index = next_index
-                    event.chain_hash = compute_chain_hash(self._secret, previous_hash, event)
-                    db.add(AuditEventORM.from_domain(event))
-                    db.commit()
-                    return
-                except IntegrityError:
-                    db.rollback()
-                    if attempts >= 3:
-                        raise
+        self._retry_chain_conflicts(lambda: self._record(event))
 
     def record_consent_artifact(self, artifact: ConsentArtifact) -> None:
         with self._session() as db:
@@ -109,14 +121,28 @@ class SQLAuditStore:
         reject_counts: dict | None = None,
         caller_phone: str | None = None,
         expected: tuple[CallState, CallMode] | None = None,
+        records: Sequence[TurnRecord] = (),
     ) -> bool:
         """Write the session; return False if it was left alone.
 
         With ``expected`` (state, mode), the write happens only if the stored
         session is still in that state, checked and written in one step. A
         turn that spent seconds waiting for the model uses this so it can't
-        undo a supervisor's takeover.
+        undo a supervisor's takeover. ``records`` are written in the same
+        transaction, so they exist only if the session was written.
         """
+        return self._retry_chain_conflicts(
+            lambda: self._save_session(session, reject_counts, caller_phone, expected, records)
+        )
+
+    def _save_session(
+        self,
+        session: CallSession,
+        reject_counts: dict | None,
+        caller_phone: str | None,
+        expected: tuple[CallState, CallMode] | None,
+        records: Sequence[TurnRecord],
+    ) -> bool:
         with self._session() as db:
             if expected is not None:
                 state, mode = expected
@@ -147,6 +173,8 @@ class SQLAuditStore:
                     existing.caller_phone_normalized = caller_phone
             else:
                 db.add(SessionORM.from_domain(session, reject_counts, caller_phone))
+            for record in records:
+                self._add_record(db, record)
             db.commit()
             return True
 
@@ -230,6 +258,39 @@ class SQLAuditStore:
 
     def _session(self) -> Session:
         return self._factory()
+
+    def _record(self, record: TurnRecord) -> None:
+        with self._session() as db:
+            self._add_record(db, record)
+            db.commit()
+
+    def _add_record(self, db: Session, record: TurnRecord) -> None:
+        """Add one record to the open transaction."""
+        if isinstance(record, AuditEvent):
+            previous_hash, next_index = self._latest_chain_tip(db, record.session_id)
+            record.chain_index = next_index
+            record.chain_hash = compute_chain_hash(self._secret, previous_hash, record)
+            db.add(AuditEventORM.from_domain(record))
+            db.flush()  # the next event in this transaction chains to this one
+        elif isinstance(record, ModelProposal):
+            db.merge(
+                ModelProposalORM.from_domain(session_id=record.session_id or "", proposal=record)
+            )
+        elif isinstance(record, ValidatorResult):
+            db.merge(ValidatorResultORM.from_domain(record))
+        else:
+            db.merge(PolicyDecisionORM.from_domain(record))
+
+    @staticmethod
+    def _retry_chain_conflicts(write: Callable[[], T]) -> T:
+        """Run ``write`` again if another writer took the same chain index."""
+        for attempt in range(3):
+            try:
+                return write()
+            except IntegrityError:
+                if attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
 
     def _latest_chain_tip(self, db: Session, session_id: str) -> tuple[str, int]:
         row = (

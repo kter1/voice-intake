@@ -121,13 +121,6 @@ _ACK_DENY_RE = re.compile(
     r"|diagnos\w*|appointment\s+is)\b|\$",
     re.IGNORECASE,
 )
-# Facts that must be backed by the practice facts if an answer states them.
-_CHECKED_TOKEN_RE = re.compile(
-    r"\d+|\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekends?"
-    r"|weekdays?|a\.?m\.?|p\.?m\.?|noon|midnight|hours?|minutes?|free|percent)\b",
-    re.IGNORECASE,
-)
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _WORD_RE = re.compile(r"[a-z]+")
 _STOPWORDS = frozenset(
     "the and for are but not you your yours our ours we us they them this that these "
@@ -143,13 +136,8 @@ _MIN_FACT_OVERLAP = 0.6
 _YES_NO_RE = re.compile(
     r"^\s*(?:(?:yes|yeah|yep|no|nope|sure|absolutely|of\s+course)\b[\s,.!]*)+", re.IGNORECASE
 )
-_NEGATION_RE = re.compile(r"\b(?:not|no|never|none|cannot|without)\b|n['’]t\b", re.IGNORECASE)
-# Words that decide or limit what a fact says. An answer must use the same ones.
-_DECISIVE_RE = re.compile(
-    r"\b(?:closed|unavailable|in[\s-]network|out[\s-]of[\s-]network|only|some|except|unless"
-    r"|until|before|after|may|at\s+least|at\s+most|up\s+to)\b",
-    re.IGNORECASE,
-)
+# "... insurance plans are out of network: Ambetter, Kaiser, Oscar."
+_PLAN_LIST_RE = re.compile(r"\b(in network|out of network): (.+)\.$")
 _SEED_BOILERPLATE_RE = re.compile(r"^This seed file is synthetic demo content\..*$", re.MULTILINE | re.DOTALL)
 # Sentence ends: "8 a.m. to 5 p.m. The office..." splits only before "The".
 _SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
@@ -158,10 +146,6 @@ _FALLBACK_FACTS = (
     "You are speaking with an AI assistant for a demo medical practice. It helps "
     "callers request appointments, and staff review every request."
 )
-
-
-def _norm(text: str) -> str:
-    return " " + _NON_ALNUM_RE.sub(" ", text.lower()).strip() + " "
 
 
 @dataclass(frozen=True)
@@ -333,54 +317,41 @@ def _key_words(text: str) -> set[str]:
     return {_SYNONYMS.get(w, w[:5]) for w in words}
 
 
-def _checked_tokens(text: str) -> list[str]:
-    """Days, times and numbers in the order they are said: ["8", "am", "5", "pm"]."""
-    return [t.lower().replace(".", "").rstrip("s") for t in _CHECKED_TOKEN_RE.findall(text)]
-
-
-def _says_the_same(line: str, fact: str) -> bool:
-    """True only if ``line`` is plainly a rewording of ``fact``.
-
-    Shared words are not enough: "Parking is not free" shares every key word
-    with "Parking is free". So nothing may be added, numbers and days must
-    match whole and in order, limiting words ("closed", "in network") must be
-    the same, and anything negated is never left to a paraphrase.
-    """
-    if _NEGATION_RE.search(line) or _NEGATION_RE.search(fact):
-        return False
-    if not _key_words(line) <= _key_words(fact):
-        return False
-
-    def decisive(text: str) -> list[str]:
-        return sorted(re.sub(r"[\s-]+", " ", m.lower()) for m in _DECISIVE_RE.findall(text))
-
-    if decisive(line) != decisive(fact):
-        return False
-    remaining = iter(_checked_tokens(fact))
-    return all(token in remaining for token in _checked_tokens(line))
+def _as_spoken(fact: str, answer: str) -> str:
+    """The fact as the caller hears it: word for word, except that a long list
+    of insurance plans is cut down to the ones the answer is about."""
+    plans = _PLAN_LIST_RE.search(fact)
+    if plans is None:
+        return fact
+    status, names = plans.groups()
+    asked = [n for n in names.split(", ") if re.search(rf"\b{re.escape(n)}\b", answer, re.IGNORECASE)]
+    if not asked:
+        return fact
+    listed = asked[0] if len(asked) == 1 else f"{', '.join(asked[:-1])} and {asked[-1]}"
+    return f"For this demo, {listed} {'is' if len(asked) == 1 else 'are'} {status}."
 
 
 def check_answer(answer: str | None, fact: str | None) -> str | None:
-    """Return a speakable answer, or None to use the deferral.
+    """Return what to say for the fact the model cited, or None to defer.
 
-    ``fact`` is the practice fact the model cited. The model's wording is
-    spoken only if it clearly says the same thing. If it is about that fact
-    but adds, changes or negates something ("The office is open on Saturdays"
-    citing "closed on Saturdays"), the caller hears the fact itself. If it is
-    about something else, it is dropped.
+    The model only picks the fact; the caller hears the practice's own words.
+    A paraphrase can't be trusted even if it shares every key word: "Parking
+    is free in any lot" is not "Parking is free in the lot next to the
+    building". The model's sentence is used to check that it meant this fact:
+    if it is about something else, the fact number was wrong and nothing is
+    said.
     """
     if not answer or not fact:
         return None
     line = _clean_line(_YES_NO_RE.sub("", str(answer), count=1))
     if not line or "?" in line or len(line.split()) > _MAX_ANSWER_WORDS:
         return None
-    line = line[:1].upper() + line[1:]
     answer_words = _key_words(line)
     if answer_words:
         shared = answer_words & _key_words(fact)
         if len(shared) / len(answer_words) < _MIN_FACT_OVERLAP:
             return None
-    approved, _ = guard_spoken_text(line if answer_words and _says_the_same(line, fact) else fact)
+    approved, _ = guard_spoken_text(_as_spoken(fact, line))
     return approved
 
 

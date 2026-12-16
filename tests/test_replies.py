@@ -254,30 +254,32 @@ OUT = "For this demo, these insurance plans are out of network: Ambetter, Kaiser
         ("The office is open on Saturdays, Sundays, and major holidays.", FACTS.get(2)),
         ("Parking is not free in the lot next to the building.", FACTS.get(4)),
         ("Parking isn't free in the lot next to the building.", FACTS.get(4)),
+        ("Parking is free in any lot.", FACTS.get(4)),  # broader than the fact
+        ("Parking is free.", FACTS.get(4)),  # leaves out where
+        ("A visit takes about 45 minutes.", VISIT),  # leaves out which visit
         ("A new-patient visit takes about 4 minutes.", VISIT),  # "4" is inside "45"
         ("Walk-in visits are available.", WALK_IN),
-        ("Kaiser is in network.", OUT),
         ("Yes, it is.", FACTS.get(4)),  # yes to what?
+        ("We're closed on Saturdays.", FACTS.get(2)),  # true, but still not ours to reword
     ],
 )
-def test_an_answer_that_changes_its_fact_is_replaced_by_the_fact(answer, fact):
-    """Sharing the fact's words is not agreeing with it. The caller hears the
-    fact itself, never the altered version."""
+def test_the_caller_hears_the_fact_not_the_models_version_of_it(answer, fact):
+    """Sharing the fact's words is not agreeing with it."""
     assert check_answer(answer, fact) == fact
 
 
 @pytest.mark.parametrize(
-    "answer, fact, spoken",
+    "answer, spoken",
     [
-        ("We're closed on Saturdays.", FACTS.get(2), "We're closed on Saturdays."),
-        ("We're open Monday through Friday, 8 AM to 5 PM.", HOURS,
-         "We're open Monday through Friday, 8 AM to 5 PM."),
-        ("Yes, parking is free.", FACTS.get(4), "Parking is free."),
-        ("A new-patient visit takes about 45 minutes.", VISIT, VISIT),
+        ("Kaiser is out of network.", "For this demo, Kaiser is out of network."),
+        ("Kaiser is in network.", "For this demo, Kaiser is out of network."),  # the list decides
+        ("Kaiser and Oscar are out of network.", "For this demo, Kaiser and Oscar are out of network."),
+        ("Those plans are out of network.", OUT),
     ],
 )
-def test_a_faithful_rewording_is_still_spoken(answer, fact, spoken):
-    assert check_answer(answer, fact) == spoken
+def test_a_list_of_plans_is_cut_down_to_the_ones_asked_about(answer, spoken):
+    assert check_answer(answer, OUT) == spoken
+    assert guard_spoken_text(spoken)[0] == spoken
 
 
 def test_every_shipped_fact_can_be_spoken_as_is():
@@ -364,7 +366,9 @@ def test_off_script_question_is_answered_then_the_step_asked_again():
         template_id="dob_prompt",
         transition=CallState.DEMOGRAPHICS,
     )
-    assert spoken == "We're closed on Saturdays. What's your date of birth?"
+    assert spoken == (
+        "The office is closed on Saturdays, Sundays, and major holidays. What's your date of birth?"
+    )
 
 
 def test_unsupported_answer_becomes_an_honest_deferral():

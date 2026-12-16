@@ -259,8 +259,9 @@ class VoiceIntakeOrchestrator:
     def handle_model_timeout_grace(self, session: CallSession) -> VoiceAction:
         """Record a model timeout without escalating.
 
-        Asks the caller to repeat, so their next utterance retries the LLM. State and mode are unchanged; escalation on repeated timeouts
-        stays with handle_model_timeout.
+        Asks the caller to repeat, so their next utterance retries the LLM.
+        State and mode are unchanged; escalation on repeated timeouts stays
+        with handle_model_timeout.
         """
         self.audit_store.record_audit_event(
             AuditEvent(

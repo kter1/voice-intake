@@ -231,4 +231,39 @@ describe("DemoPage call start", () => {
     await act(async () => answer(reply("dob_prompt", "demographics")));
     expect(tts.speak).not.toHaveBeenCalled();
   });
+
+  it("keeps the microphone closed after a reset until the call is started again", async () => {
+    Object.defineProperty(navigator, "userActivation", {
+      configurable: true,
+      value: { hasBeenActive: true },
+    });
+    try {
+      await startCall();
+      api.submitTurn.mockResolvedValue(reply("dob_prompt", "demographics"));
+      await say("Jordan Lee");
+      await waitFor(() => expect(mics()).toBe(2));
+
+      // Reset while the microphone is open and has just heard something.
+      const oldMic = MockSpeechRecognition.instances[1];
+      const heard = Object.assign([{ transcript: "March fourth" }], { isFinal: true });
+      act(() => oldMic.onresult?.({ resultIndex: 0, results: [heard] }));
+      api.submitTurn.mockClear();
+      tts.speak.mockClear();
+      const speech = holdSpeech();
+      await userEvent.click(screen.getByRole("button", { name: "Reset" }));
+      expect(oldMic.abort).toHaveBeenCalled();
+      act(() => oldMic.onend?.());
+      await waitFor(() => expect(tts.speak).toHaveBeenCalledTimes(1)); // the new greeting
+      speech.finish();
+      await act(async () => {});
+      expect(mics()).toBe(2);
+      expect(api.submitTurn).not.toHaveBeenCalled();
+
+      await userEvent.click(await screen.findByRole("button", { name: /start the call/i }));
+      speech.finish();
+      await waitFor(() => expect(mics()).toBe(3));
+    } finally {
+      Reflect.deleteProperty(navigator, "userActivation");
+    }
+  });
 });

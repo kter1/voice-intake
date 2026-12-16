@@ -9,29 +9,50 @@ never cut off. Ollama keeps what arrived, so running it again continues.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
+import threading
 import time
-import urllib.error
 import urllib.request
 
 
-def pull(base_url: str, model: str, stall_seconds: float) -> str | None:
-    """Return None on success, else the reason it failed."""
-    request = urllib.request.Request(
-        f"{base_url.rstrip('/')}/api/pull",
-        data=json.dumps({"model": model, "stream": True}).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    last_progress: tuple[object, ...] = ()
-    last_change = time.monotonic()
-    shown = ""
-    try:
-        # The timeout covers silence; the check below covers an Ollama that
-        # keeps repeating the same progress line.
-        with urllib.request.urlopen(request, timeout=stall_seconds) as response:
+def _stalled(seconds: float) -> str:
+    return f"no progress for {seconds:.0f} seconds"
+
+
+class _Pull(threading.Thread):
+    """Reads Ollama's progress lines, noting when one last showed progress."""
+
+    def __init__(self, base_url: str, model: str, stall_seconds: float) -> None:
+        super().__init__(daemon=True)  # a stuck read must not keep us running
+        self._request = urllib.request.Request(
+            f"{base_url.rstrip('/')}/api/pull",
+            data=json.dumps({"model": model, "stream": True}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        self._timeout = stall_seconds
+        self.last_change = time.monotonic()
+        self.given_up = False
+        self.problem: str | None = None
+
+    def run(self) -> None:
+        try:
+            self.problem = self._read()
+        except TimeoutError:  # the same limit, noticed here first
+            self.problem = _stalled(self._timeout)
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", None) or exc
+            self.problem = str(reason) or type(exc).__name__
+
+    def _read(self) -> str | None:
+        last_progress: tuple[object, ...] = ()
+        shown = ""
+        with urllib.request.urlopen(self._request, timeout=self._timeout) as response:
             for line in response:
+                if self.given_up:
+                    return None
                 if not line.strip():
                     continue
                 event = json.loads(line)
@@ -43,21 +64,31 @@ def pull(base_url: str, model: str, stall_seconds: float) -> str | None:
                     return None
                 progress = (event.get("status"), event.get("completed"))
                 if progress != last_progress:
-                    last_progress, last_change = progress, time.monotonic()
-                elif time.monotonic() - last_change > stall_seconds:
-                    return f"no progress for {stall_seconds:.0f} seconds"
+                    last_progress, self.last_change = progress, time.monotonic()
                 total, done = event.get("total") or 0, event.get("completed") or 0
                 if total > 50_000_000:
                     text = f"  {100 * done / total:3.0f}% of {total / 1e9:.1f} GB"
                     if text != shown:
                         print(f"\r{text}", end="", flush=True)
                         shown = text
-    except TimeoutError:
-        return f"no answer for {stall_seconds:.0f} seconds"
-    except (OSError, ValueError) as exc:
-        reason = getattr(exc, "reason", None) or exc
-        return str(reason) or type(exc).__name__
-    return "the download ended early"
+        return "the download ended early"
+
+
+def pull(base_url: str, model: str, stall_seconds: float) -> str | None:
+    """Return None on success, else the reason it failed.
+
+    The clock runs here, not between reads: silence, blank lines, half a line
+    and the same progress over and over all count as a stall.
+    """
+    reader = _Pull(base_url, model, stall_seconds)
+    reader.start()
+    while reader.is_alive():
+        left = reader.last_change + stall_seconds - time.monotonic()
+        if left <= 0:
+            reader.given_up = True
+            return _stalled(stall_seconds)
+        reader.join(left)
+    return reader.problem
 
 
 def main() -> int:

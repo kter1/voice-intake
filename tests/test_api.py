@@ -1021,6 +1021,62 @@ def test_a_turn_in_flight_does_not_undo_a_supervisor_takeover(monkeypatch, model
     assert store.load_session(session_id).current_state == CallState.HUMAN_TAKEOVER
 
 
+@pytest.mark.parametrize(
+    "decide, model_answers, event",
+    [
+        ("handle_model_proposal", True, "voice_action_emitted"),
+        ("handle_model_timeout_grace", False, "model_timeout"),
+    ],
+)
+def test_a_dropped_turn_leaves_no_record_of_having_spoken(
+    monkeypatch, decide, model_answers, event
+):
+    """The takeover lands after the turn re-checked the session and before it
+    saved: the caller never heard this reply, so the audit must not say so."""
+    import voice_intake.api.routers.turns as turns_module
+    from voice_intake.models import CallState, ModelProposal
+    from voice_intake.orchestrator import VoiceIntakeOrchestrator
+
+    async def _model(prompt, source_turn_id, proposal_id=None, **kwargs):
+        if not model_answers:
+            return None
+        return ModelProposal(
+            proposal_id=proposal_id, source_turn_id=source_turn_id,
+            template_id="appointment_reason_prompt", variables={},
+            requested_transition=CallState.REASON_FOR_VISIT, model_version="fake",
+        )
+
+    monkeypatch.setattr(turns_module, "propose_next_action", _model)
+    original = getattr(VoiceIntakeOrchestrator, decide)
+
+    def _run(take_over):
+        app, store = _make_test_app_with_settings(_demo_profile_settings())
+        client = TestClient(app, raise_server_exceptions=True)
+        session_id = _open_demo_session(client)
+
+        def _decide(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            if take_over:
+                _take_over(TestClient(app), session_id)
+            return result
+
+        monkeypatch.setattr(VoiceIntakeOrchestrator, decide, _decide)
+        data = client.post(
+            f"/session/{session_id}/turn", json={"transcript": "purple elephant"}
+        ).json()
+        events = [e.event_type.value for e in store.audit_events_for_session(session_id)]
+        assert client.get(f"/session/{session_id}/audit/verify").json()["valid"] is True
+        return data, events
+
+    data, events = _run(take_over=False)
+    assert data["voice_action"] is not None
+    assert events.count(event) == 1  # a turn that counts is still recorded
+
+    data, events = _run(take_over=True)
+    assert data["rejection"]["reason"] == "staff_takeover"
+    assert events.count(event) == 0
+
+
 def test_save_session_with_expected_state_leaves_a_changed_session_alone():
     from voice_intake.models import CallMode, CallState
 
