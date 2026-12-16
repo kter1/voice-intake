@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 import httpx
-import time
 import pytest
 
 from voice_intake.models import CallState, ModelProposal

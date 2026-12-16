@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import shutil
 import signal
 import socket
 import subprocess
@@ -97,12 +96,44 @@ done
     assert run.stdout.splitlines() == ["slow: stopped, gone", "stuck: not stopped, alive"], run.stderr
 
 
+# Hides lsof from the launcher's functions, as on a small Linux system.
+NO_LSOF = 'command() { if [ "${2:-}" = lsof ]; then return 1; fi; builtin command "$@"; }'
+
+
+@pytest.mark.parametrize("hide", ["", NO_LSOF], ids=["as is", "without lsof"])
+def test_only_our_own_server_counts_as_ours(ollama, hide):
+    """Not knowing is a no: "yes" would adopt whatever answers on the port."""
+    script = f"""
+set -euo pipefail
+{hide}
+{_functions("descendants", "served_by")}
+"{sys.executable}" -c 'import socket, time
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(); print(s.getsockname()[1], flush=True); time.sleep(30)' >"$UP" &
+pid=$!
+while [ ! -s "$UP" ]; do sleep 0.1; done
+if served_by "$(cat "$UP")" "$pid"; then echo "own: yes"; else echo "own: no"; fi
+if served_by "$(cat "$UP")" "$$"; then echo "started by us: yes"; else echo "started by us: no"; fi
+if served_by {ollama.server_port} "$pid"; then echo "other: yes"; else echo "other: no"; fi
+if served_by 1 "$pid"; then echo "nobody: yes"; else echo "nobody: no"; fi
+kill "$pid"
+"""
+    with tempfile.NamedTemporaryFile() as up:
+        run = subprocess.run(
+            ["bash", "-c", script], env={**os.environ, "UP": up.name},
+            capture_output=True, text=True, timeout=30,
+        )
+    # Only Linux has /proc; macOS always has lsof.
+    known = "yes" if not hide or Path("/proc/net/tcp").exists() else "no"
+    assert run.stdout.splitlines() == [
+        f"own: {known}", f"started by us: {known}", "other: no", "nobody: no"
+    ], run.stderr
+
+
+@pytest.mark.parametrize("hide", ["", NO_LSOF], ids=["as is", "without lsof"])
 @pytest.mark.parametrize("own_fails", ["at once", "late"])
-def test_another_checkouts_ollama_is_never_adopted(tmp_path, ollama, own_fails):
+def test_another_checkouts_ollama_is_never_adopted(tmp_path, ollama, own_fails, hide):
     """Two checkouts starting together can pick the same port. The one that loses
     it sees the other's Ollama answer there, and must move to the next port."""
-    if shutil.which("lsof") is None:
-        pytest.skip("needs lsof to tell whose server it is")
     (tmp_path / "ollama.py").write_text(f"""
 import os, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -124,6 +155,7 @@ server.serve_forever()
     script = f"""
 set -euo pipefail
 PY="{sys.executable}"; RUN_DIR="{tmp_path}"; OLLAMA_URL=""; OLLAMA_PROBLEM=""; ollama_pid=""
+{hide}
 http_ok() {{ curl -sf -m 3 -o /dev/null "$1" 2>/dev/null; }}
 {_functions("port_in_use", "descendants", "any_alive", "stop_pid", "served_by", "start_private_ollama")}
 app_name() {{ echo Terminal; }}
@@ -143,6 +175,10 @@ else
 fi
 """
     run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+    if hide and not Path("/proc/net/tcp").exists():
+        # No way to tell: go without, rather than use someone else's.
+        assert run.stdout.startswith("Ollama could not get a port of its own"), run.stderr
+        return
     assert run.stdout.startswith("ours on "), run.stdout + run.stderr
     assert run.stdout.split()[-1] != str(ollama.server_port)
 

@@ -149,15 +149,25 @@ stop_pid() {
   return 0
 }
 
-# True if the server on port $1 is process $2 or one it started (or if that
-# can't be checked).
+# True only if the server on port $1 is known to be process $2 or one it
+# started. Linux may not have lsof, but says the same in /proc: the sockets
+# listening on a port (state 0A), and the sockets each process has open.
 served_by() {
-  command -v lsof >/dev/null 2>&1 || return 0
   local listeners pid
-  listeners="$(lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null || true)"
-  for pid in "$2" $(descendants "$2"); do
-    if printf '%s\n' "$listeners" | grep -qx "$pid"; then return 0; fi
-  done
+  if command -v lsof >/dev/null 2>&1; then
+    listeners="$(lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null || true)"
+    for pid in "$2" $(descendants "$2"); do
+      if printf '%s\n' "$listeners" | grep -qx "$pid"; then return 0; fi
+    done
+  elif [ -r /proc/net/tcp ]; then
+    listeners="$(cat /proc/net/tcp /proc/net/tcp6 2>/dev/null \
+      | awk -v port="$(printf ':%04X' "$1")" \
+        '$4 == "0A" && substr($2, length($2) - 4) == port { print "socket:[" $10 "]" }' || true)"
+    [ -n "$listeners" ] || return 1
+    for pid in "$2" $(descendants "$2"); do
+      if ls -l "/proc/$pid/fd" 2>/dev/null | grep -F "$listeners" >/dev/null; then return 0; fi
+    done
+  fi
   return 1
 }
 
