@@ -57,7 +57,7 @@ http_ok() { curl -sf -m "${2:-3}" -o /dev/null "$1" 2>/dev/null; }
 
 port_in_use() {
   "$PY" - "$1" <<'EOF'
-import socket, sys
+import errno, socket, sys
 # Both addresses: Vite listens on "localhost", which can be IPv6 only.
 for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
     try:
@@ -67,11 +67,30 @@ for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
                 sys.exit(0)
     except OSError:
         pass
+# A server stuck while starting holds its port without answering on it.
+for family, host in (
+    (socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0"),
+    (socket.AF_INET6, "::1"), (socket.AF_INET6, "::"),
+):
+    try:
+        with socket.socket(family) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s.bind((host, int(sys.argv[1])))
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            sys.exit(0)
 sys.exit(1)
 EOF
 }
 
-listening_pid() { lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | head -1 || true; }
+# The processes holding port $1, whether or not they answer on it. Programs
+# only connected to it (shown as "local->remote") are left out.
+port_holders() {
+  lsof -nP -iTCP:"$1" -Fpn 2>/dev/null \
+    | awk '/^p/ { pid = substr($0, 2) } /^n/ && !/->/ { print pid }' | sort -u || true
+}
 
 process_cwd() { lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1 || true; }
 
@@ -147,13 +166,18 @@ free_port() {
 # Print the first usable port from $1 on: a leftover server of ours is
 # stopped, a port another program uses is skipped. Prints nothing if none.
 claim_port() {
-  local port="$1" last=$(( $1 + 20 )) pid
+  local port="$1" last=$(( $1 + 20 )) pid stopped
   while [ "$port" -le "$last" ]; do
     if ! port_in_use "$port"; then echo "$port"; return 0; fi
-    pid="$(listening_pid "$port")"
-    if [ -n "$pid" ] && ours "$pid"; then
-      say "Stopping a server left over from an earlier run (port $port)..." >&2
-      stop_pid "$pid"
+    stopped=""
+    for pid in $(port_holders "$port"); do
+      if ours "$pid"; then
+        [ -n "$stopped" ] || say "Stopping a server left over from an earlier run (port $port)..." >&2
+        stopped=1
+        stop_pid "$pid"
+      fi
+    done
+    if [ -n "$stopped" ]; then
       sleep 0.5
       if ! port_in_use "$port"; then echo "$port"; return 0; fi
     fi

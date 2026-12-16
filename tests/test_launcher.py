@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -85,6 +86,27 @@ interruptible sleep 30 || true
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=10) == 130
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("answers", [True, False], ids=["answering", "stuck"])
+def test_a_port_held_by_a_stuck_server_is_not_free(answers):
+    """A server stuck while starting holds its port but doesn't answer on it.
+    Calling that port free made the new backend crash with "in use"."""
+    with socket.socket() as held:
+        held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        held.bind(("127.0.0.1", 0))
+        if answers:
+            held.listen()
+        port = held.getsockname()[1]
+        script = f"""
+set -euo pipefail
+PY="{sys.executable}"
+{_functions("port_in_use", "port_holders")}
+if port_in_use {port}; then echo in use; else echo free; fi
+if command -v lsof >/dev/null 2>&1; then port_holders {port}; else echo {os.getpid()}; fi
+"""
+        run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    assert run.stdout.split("\n")[:2] == ["in use", str(os.getpid())], run.stderr
 
 
 def test_launcher_waits_on_the_open_health_check():
