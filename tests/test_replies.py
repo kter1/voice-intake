@@ -5,6 +5,7 @@ import asyncio
 import json
 
 import httpx
+import time
 import pytest
 
 from voice_intake.models import CallState, ModelProposal
@@ -296,15 +297,36 @@ def test_unreadable_facts_file_is_skipped(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "spoken_id", ["AB12345678", "W123 456 789", "123 456 789", "1 2 3 4 5 6 7", "1EG4-TE5-MK73"]
+    "spoken_id",
+    [
+        "AB12345678", "W123 456 789", "123 456 789", "1 2 3 4 5 6 7", "1EG4-TE5-MK73",
+        "AB12 CD34 EF56", "ab12 cd34", "1EG4 TE5 MK73", "ABC 123 DEF 456", "a b 1 2 c d 3 4",
+    ],
 )
 def test_member_ids_never_reach_the_model(spoken_id):
     text = format_conversation([("caller", f"I need a checkup, my member ID is {spoken_id}")])
     assert text == "CALLER: I need a checkup, my member ID is [MEMBER_ID]"
 
 
-def test_redaction_leaves_ordinary_numbers_alone():
-    said = "I'm free after 3:30 on the 12th, room 204, and it has hurt for 10 days"
+@pytest.mark.parametrize("spoken_id", ["AB12 CD34 EF56", "1EG4 TE5 MK73", "XY98-76Z-54"])
+def test_grouped_ids_are_caught_without_being_called_an_id(spoken_id):
+    text = format_conversation([("caller", f"It says {spoken_id} on the card")])
+    assert text == "CALLER: It says [MEMBER_ID] on the card"
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "I'm free after 3:30 on the 12th, room 204, and it has hurt for 10 days",
+        "The 12th or 13th, between 10am and 11am, 10am 11am or 12pm 1pm",
+        "I take 50mg 2 times a day and 100mg 1 time at night",
+        "It's the C5 C6 C7 T1 area, and I had a B12 shot 2 weeks ago",
+        "My number one problem is my knee, a group of 4 of us played",
+        "Is there an ID I need to bring, and what is the policy on being 15 minutes late?",
+        "I'm a member of a gym and I hurt 2 fingers",
+    ],
+)
+def test_redaction_leaves_ordinary_numbers_alone(said):
     assert format_conversation([("caller", said)]) == f"CALLER: {said}"
 
 
@@ -699,3 +721,11 @@ def test_ollama_warm_up_failure_does_not_raise():
         "http://ollama.test", "llama3.1:8b", FACTS, transport=httpx.MockTransport(handler)
     )
     asyncio.run(phraser.warm_up())
+
+
+@pytest.mark.parametrize("start, repeated", [("id ", "a "), ("", "1-"), ("", "id is "), ("id ", "a 1 ")])
+def test_redaction_stays_fast_on_very_long_text(start, repeated):
+    """Unlimited repeats in the patterns took 10 to 25 seconds on these."""
+    started = time.monotonic()
+    format_conversation([("caller", start + repeated * 10_000)])
+    assert time.monotonic() - started < 2
