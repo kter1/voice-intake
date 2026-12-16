@@ -702,8 +702,8 @@ def _demo_profile_settings() -> Settings:
 
 
 def test_demo_profile_first_timeout_holds_then_second_escalates(monkeypatch):
-    """Demo profile: first LLM timeout emits hold_message and keeps the session
-    alive; a second consecutive timeout escalates to HUMAN_TAKEOVER."""
+    """Demo profile: first LLM timeout asks the caller to repeat and keeps the
+    session alive; a second consecutive timeout escalates to HUMAN_TAKEOVER."""
     import voice_intake.api.routers.turns as turns_module
 
     async def _fake_timeout(*args, **kwargs):
@@ -726,7 +726,7 @@ def test_demo_profile_first_timeout_holds_then_second_escalates(monkeypatch):
     data1 = resp1.json()
     assert data1["current_state"] == "opening"  # not escalated
     assert data1.get("rejection") is None
-    assert data1["voice_action"]["template_id"] == "hold_message"
+    assert data1["voice_action"]["template_id"] == "timeout_retry_prompt"
 
     resp2 = client.post(f"/session/{session_id}/turn", json={
         "transcript": "purple elephant again",
@@ -777,7 +777,7 @@ def test_demo_profile_timeout_counter_resets_after_success(monkeypatch):
     session_id = resp.json()["session_id"]
 
     resp1 = client.post(f"/session/{session_id}/turn", json={"transcript": "one"})
-    assert resp1.json()["voice_action"]["template_id"] == "hold_message"
+    assert resp1.json()["voice_action"]["template_id"] == "timeout_retry_prompt"
     assert resp1.json()["current_state"] == "opening"
 
     resp2 = client.post(f"/session/{session_id}/turn", json={"transcript": "two"})
@@ -786,7 +786,7 @@ def test_demo_profile_timeout_counter_resets_after_success(monkeypatch):
 
     # Counter reset by the success above: this timeout gets grace, not takeover.
     resp3 = client.post(f"/session/{session_id}/turn", json={"transcript": "three"})
-    assert resp3.json()["voice_action"]["template_id"] == "hold_message"
+    assert resp3.json()["voice_action"]["template_id"] == "timeout_retry_prompt"
     assert resp3.json()["current_state"] == "reason_for_visit"
 
 
@@ -976,3 +976,86 @@ def test_default_profile_never_emits_spoken_text(monkeypatch):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── A supervisor takes over while a turn waits for the model ─────────────────
+
+
+def _open_demo_session(client):
+    resp = client.post("/session/open", json={"telephony_call_id": "call-race", "operator_id": "op-1"})
+    return resp.json()["session_id"]
+
+
+def _take_over(client, session_id):
+    resp = client.post(f"/session/{session_id}/supervisor/intervene", json={
+        "intervention_type": "forced_takeover", "reason_code": "test", "notes": "",
+    })
+    assert resp.json()["current_state"] == "human_takeover"
+
+
+@pytest.mark.parametrize("model_result", ["reply", "timeout"])
+def test_a_turn_in_flight_does_not_undo_a_supervisor_takeover(monkeypatch, model_result):
+    import voice_intake.api.routers.turns as turns_module
+    from voice_intake.models import CallState, ModelProposal
+
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app, raise_server_exceptions=True)
+    session_id = _open_demo_session(client)
+
+    async def _slow_model(prompt, source_turn_id, proposal_id=None, **kwargs):
+        _take_over(TestClient(app), session_id)
+        if model_result == "timeout":
+            return None
+        return ModelProposal(
+            proposal_id=proposal_id, source_turn_id=source_turn_id,
+            template_id="appointment_reason_prompt", variables={},
+            requested_transition=CallState.REASON_FOR_VISIT, model_version="fake",
+        )
+
+    monkeypatch.setattr(turns_module, "propose_next_action", _slow_model)
+    data = client.post(f"/session/{session_id}/turn", json={"transcript": "purple elephant"}).json()
+
+    assert data["voice_action"] is None
+    assert data["rejection"]["reason"] == "staff_takeover"
+    assert data["current_state"] == "human_takeover"
+    assert store.load_session(session_id).current_state == CallState.HUMAN_TAKEOVER
+
+
+def test_save_session_with_expected_state_leaves_a_changed_session_alone():
+    from voice_intake.models import CallMode, CallState
+
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app)
+    session_id = _open_demo_session(client)
+    stale = store.load_session(session_id)
+    expected = (stale.current_state, stale.mode)
+    _take_over(client, session_id)
+
+    stale.current_state = CallState.REASON_FOR_VISIT
+    assert store.save_session(stale, expected=expected) is False
+    now = store.load_session(session_id)
+    assert (now.current_state, now.mode) == (CallState.HUMAN_TAKEOVER, CallMode.HUMAN_TAKEOVER)
+
+    expected = (now.current_state, now.mode)
+    assert store.save_session(now, expected=expected) is True
+
+
+def test_a_saved_turn_still_succeeds_when_history_cannot_be_written(monkeypatch):
+    from voice_intake.db import SQLAuditStore
+    from voice_intake.models import CallState, Speaker
+
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app, raise_server_exceptions=True)
+    session_id = _open_demo_session(client)
+    record = SQLAuditStore.record_turn
+
+    def _fail_for_ai(self, sid, turn):
+        if turn.speaker == Speaker.AI:
+            raise RuntimeError("disk full")
+        record(self, sid, turn)
+
+    monkeypatch.setattr(SQLAuditStore, "record_turn", _fail_for_ai)
+    resp = client.post(f"/session/{session_id}/turn", json={"transcript": "I have chest pain"})
+    assert resp.status_code == 200
+    assert resp.json()["current_state"] == "emergency_exit"
+    assert store.load_session(session_id).current_state == CallState.EMERGENCY_EXIT

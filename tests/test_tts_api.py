@@ -156,3 +156,31 @@ def test_real_kokoro_speaks_a_short_line():
     assert 0.4 < seconds < 3.0
     with pytest.raises(ValueError):
         tts.synthesize("Hello.", voice="zz_nobody")
+
+
+@pytest.mark.parametrize(
+    "configured, default",
+    [("af_sky", "af_sky"), ("af_bella", "af_bella"), ("not_a_voice", "af_heart")],
+)
+def test_the_default_voice_can_always_be_spoken(monkeypatch, tmp_path, configured, default):
+    """TTS_VOICE may name an installed voice outside the short list. Listing it
+    as the default and then refusing to speak it would silence the voice."""
+    import sys
+    import types
+
+    from voice_intake.tts import KokoroTTS
+
+    class FakeKokoro:
+        def __init__(self, model, voices) -> None: ...
+
+        def get_voices(self):
+            return ["af_heart", "af_bella", "af_sky"]
+
+        def create(self, text, voice, speed, lang):
+            return [0.0, 0.1], 24000
+
+    monkeypatch.setitem(sys.modules, "kokoro_onnx", types.SimpleNamespace(Kokoro=FakeKokoro))
+    tts = KokoroTTS(tmp_path / "m", tmp_path / "v", configured)
+    assert default in {v.id for v in tts.voices()}
+    assert tts.default_voice == default
+    assert tts.synthesize("Hello.")[:4] == b"RIFF"

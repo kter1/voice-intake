@@ -25,7 +25,7 @@ The system illustrates an inbound-call flow end-to-end against synthetic data: S
 
 ## Quickstart - AI Demo
 
-### Easiest: `make demo-local` - one command, no API key, runs on your computer
+### Easiest: `make demo-local` - one command, no API key
 
 On a Mac with [Homebrew](https://brew.sh), install the tools once:
 
@@ -80,7 +80,7 @@ The demo starts the backend on `:8000` and the dashboard on `:5173`. Open **http
 
 > **Natural-language responses (demo profile):** In the demo policy profile, the LLM may propose a short conversational phrasing (`spoken_response`) alongside its template selection. A deterministic, reject-only speech guard (length bounds, unmasked-digit detection, markup rejection, clinical-language deny list) decides whether that phrasing is spoken; on any guard failure the approved template text is used instead. The template/validator gate on state transitions is unchanged, the guard outcome (and a hash of the spoken text, never the text itself) is recorded in the audit trail, and the default profile (telephony and any non-demo deployment) remains template-only. The guard is demo-grade screening: it does not detect names or other non-numeric PHI, and it is not a reviewed clinical-safety control.
 
-> **No scripted behavior:** `make demo` does not use `DemoRouter` or `MOCK_LLM`. In the demo profile, the first consecutive LLM timeout plays a brief hold message and retries on the caller's next utterance; a second consecutive timeout escalates to human takeover. The default profile escalates immediately. Worst-case dead air per turn is bounded by `LLM_TIMEOUT_SECONDS` × (`LLM_MAX_RETRIES` + 1); set `LLM_MAX_RETRIES=1` for phone-pace demos.
+> **No scripted behavior:** `make demo` does not use `DemoRouter` or `MOCK_LLM`. In the demo profile, the first consecutive LLM timeout asks the caller to repeat and tries again with their next words; a second consecutive timeout escalates to human takeover. The default profile escalates immediately. When the provider doesn't answer, expect about `LLM_TIMEOUT_SECONDS` × (`LLM_MAX_RETRIES` + 1) of silence plus short pauses between attempts. That is an estimate, not a limit; set `LLM_MAX_RETRIES=1` for phone-pace demos.
 
 > **Demo policy:** The demo forces `POLICY_PROFILE=demo`, which skips recording and AI-assistance consent gates because this portfolio demo is not actually recording calls. The default policy (used by telephony and any non-demo deployment) still requires both consents.
 
@@ -278,8 +278,8 @@ make clean        # kill servers, remove __pycache__
 Requires **Python 3.13** and **Node 20.19+** (or 22.12+, for Vite 8).
 
 - All Python commands run from a project-local `.venv` that `make install` creates with `python3.13`; the system `python3` is never used. Newer Pythons such as 3.15 are not supported yet, because `onnxruntime` (needed by `chromadb`) ships no wheels for them. On macOS: `brew install python@3.13`. To use another interpreter: `make install PYTHON=/path/to/python3.13`. To rebuild from scratch: `rm -rf .venv && make install`.
-- Every run target starts the backend, waits until it answers, starts the dashboard and opens the page in Chrome (`OPEN_BROWSER=0` to skip that). Ctrl-C stops everything. Running a target again restarts it cleanly: servers left over from this checkout are stopped, and ports used by other programs are skipped.
-- `make demo-local` and `make dev-ollama` use the Ollama at `OLLAMA_BASE_URL` if it answers. Otherwise they start their own on `:11435` (log: `.run/ollama.log`), download the model if needed, and keep it loaded until you stop. Without a usable Ollama, `demo-local` runs with the scripted wording and `dev-ollama` stops; both print the steps to fix it.
+- Every run target starts the backend, waits until it answers, starts the dashboard and opens the page in Chrome (`OPEN_BROWSER=0` to skip that). Ctrl-C stops everything. Running a target again restarts it cleanly: servers left over from this checkout are stopped, and ports used by other programs are skipped. The backend only accepts connections from this computer; set `BACKEND_HOST=0.0.0.0` (and an `API_KEY`) to open it to your network.
+- `make demo-local` and `make dev-ollama` use the Ollama at `OLLAMA_BASE_URL` if it answers. Otherwise they start their own on the first free port from `:11435` (log: `.run/ollama.log`), download the model if needed, and keep it loaded until you stop. Without a usable Ollama, `demo-local` runs with the scripted wording and `dev-ollama` stops; both print the steps to fix it.
 - The knowledge base (ChromaDB, local `sentence-transformers` embeddings, which pull in torch, and PDF/DOCX parsing) is the optional `rag` extra. `make dev`, `make dev-ollama` and `make demo-local` don't need it, so a fresh clone is ready in about a minute. `make demo`, `make dev-real` and `make test` install it automatically; the first time takes several minutes. Without it, `/knowledge` endpoints answer 503, and starting with `MOCK_RAG=false` stops with instructions.
 
 ### How `make demo-local` talks
@@ -287,10 +287,11 @@ Requires **Python 3.13** and **Node 20.19+** (or 22.12+, for Vite 8).
 The booking steps (reason, name, date of birth, insurance, confirmation) are scripted, so the call always reaches a booking. A local model (`OLLAMA_MODEL`, default `llama3.1:8b`) only words the replies around those steps:
 
 - **Acknowledgments.** "Sorry to hear about your knee." / "Thanks, Jordan." in front of the next question. An acknowledgment is dropped (the scripted line is spoken alone) if it is long, asks or promises anything, contains digits, speaks for the practice, repeats an earlier line, or takes over 3 seconds.
-- **Questions mid-call.** The model answers from a short list of practice facts (`data/rag_seed/demo_practice/*.txt` plus the demo insurance tables), then the step is asked again. The answer must cite a fact, share most of its key words, and state no day, time or number that the fact doesn't. Otherwise, or after 8 seconds, the caller hears "I don't have that information here, but our staff can follow up with you about it."
+- **Questions mid-call.** The model answers from a short list of practice facts (`data/rag_seed/demo_practice/*.txt` plus the demo insurance tables), then the step is asked again. The answer must cite a fact. The model's wording is spoken only if it plainly says the same thing: nothing added, the same numbers and days, nothing negated. If it is about the right fact but changes it, the fact itself is spoken. If it is about something else, or takes over 8 seconds, the caller hears "I don't have that information here, but our staff can follow up with you about it."
 - **Fixed answers, no model.** "Who am I talking to?" always gets the AI disclosure. Requests for a diagnosis or treatment advice get "I'm not able to answer medical questions, but a clinician can go over that with you at your visit." Emergency, hand-off, consent and closing lines are never reworded.
-- What the caller said is redacted (dates, phone and ID numbers) before it reaches the model, everything stays on this computer, and every spoken line still passes the speech guard and is hashed in the audit trail.
-- Without Ollama, or with `NATURAL_REPLIES=false`, the same call runs with the scripted wording.
+- What the caller said is redacted (dates, phone and ID numbers) before it reaches the model. Wording from the model must also pass the speech guard, and its hash goes in the audit trail. Scripted lines are recorded by template ID instead, with an empty hash.
+- The AI model and the neural voice run on this computer. **Speech recognition does not:** Chrome and Edge send microphone audio to Google or Microsoft to turn it into text. Use made-up details, or type instead.
+- Without Ollama, or with `make demo-local NATURAL_REPLIES=false`, the same call runs with the scripted wording.
 
 On an M2 Mac with 16 GB, acknowledgments take about 1 second and answers 1.5 to 4 seconds. Other heavy work on the computer slows them down. `make demo-local` keeps the model loaded while it runs; if it is ever unloaded, the scripted wording covers until it is back.
 

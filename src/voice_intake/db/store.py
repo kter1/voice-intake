@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from sqlalchemy import update
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import IntegrityError
 
 from voice_intake.models import (
     AppointmentRequest,
     AuditEvent,
+    CallMode,
     CallSession,
+    CallState,
     ConsentArtifact,
     ModelProposal,
     PolicyDecision,
@@ -105,8 +108,30 @@ class SQLAuditStore:
         session: CallSession,
         reject_counts: dict | None = None,
         caller_phone: str | None = None,
-    ) -> None:
+        expected: tuple[CallState, CallMode] | None = None,
+    ) -> bool:
+        """Write the session; return False if it was left alone.
+
+        With ``expected`` (state, mode), the write happens only if the stored
+        session is still in that state, checked and written in one step. A
+        turn that spent seconds waiting for the model uses this so it can't
+        undo a supervisor's takeover.
+        """
         with self._session() as db:
+            if expected is not None:
+                state, mode = expected
+                claimed = db.execute(
+                    update(SessionORM)
+                    .where(
+                        SessionORM.session_id == session.session_id,
+                        SessionORM.current_state == state.value,
+                        SessionORM.mode == mode.value,
+                    )
+                    .values(current_state=session.current_state.value, mode=session.mode.value)
+                )
+                if claimed.rowcount != 1:
+                    db.rollback()
+                    return False
             existing = db.get(SessionORM, session.session_id)
             if existing:
                 existing.current_state = session.current_state.value
@@ -123,6 +148,7 @@ class SQLAuditStore:
             else:
                 db.add(SessionORM.from_domain(session, reject_counts, caller_phone))
             db.commit()
+            return True
 
     def load_session(self, session_id: str) -> CallSession | None:
         with self._session() as db:

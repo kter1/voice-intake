@@ -158,6 +158,53 @@ describe("VoiceInputPanel", () => {
     expect(latestRecognition?.stop).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the turn open when the caller goes on talking after a finished phrase", async () => {
+    Object.defineProperty(window, "SpeechRecognition", {
+      configurable: true,
+      value: MockSpeechRecognition,
+    });
+    const onTranscript = vi.fn();
+    const VoiceInputPanel = await loadVoiceInputPanel();
+    render(<VoiceInputPanel onTranscript={onTranscript} pauseMs={200} />);
+    await userEvent.click(getMicButton());
+
+    const first = Object.assign([{ transcript: "March fourth" }], { isFinal: true });
+    const more = Object.assign([{ transcript: "nineteen" }], { isFinal: false });
+    latestRecognition?.onresult?.({ resultIndex: 0, results: [first] });
+    latestRecognition?.onresult?.({ resultIndex: 1, results: [first, more] });
+    await new Promise((r) => setTimeout(r, 300));
+    expect(latestRecognition?.stop).not.toHaveBeenCalled();
+    expect(onTranscript).not.toHaveBeenCalled();
+
+    const rest = Object.assign([{ transcript: "1985" }], { isFinal: true });
+    latestRecognition?.onresult?.({ resultIndex: 1, results: [first, rest] });
+    await waitFor(() => expect(onTranscript).toHaveBeenCalledWith("March fourth 1985", "voice"));
+    expect(onTranscript).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send what was heard once the caller switches to typing", async () => {
+    Object.defineProperty(window, "SpeechRecognition", {
+      configurable: true,
+      value: MockSpeechRecognition,
+    });
+    const onTranscript = vi.fn();
+    const VoiceInputPanel = await loadVoiceInputPanel();
+    render(<VoiceInputPanel onTranscript={onTranscript} pauseMs={100} />);
+    await userEvent.click(getMicButton());
+    const heard = Object.assign([{ transcript: "Jordan Leaf" }], { isFinal: true });
+    latestRecognition?.onresult?.({ resultIndex: 0, results: [heard] });
+
+    await userEvent.click(screen.getByRole("button", { name: /type instead/i }));
+    expect(latestRecognition?.abort).toHaveBeenCalled();
+    latestRecognition?.onend?.(); // browsers report the end after an abort
+    await new Promise((r) => setTimeout(r, 200));
+    expect(onTranscript).not.toHaveBeenCalled();
+
+    await userEvent.type(screen.getByRole("textbox"), "Jordan Lee{Enter}");
+    expect(onTranscript).toHaveBeenCalledTimes(1);
+    expect(onTranscript).toHaveBeenCalledWith("Jordan Lee", "text");
+  });
+
   it("opens the microphone hands-free when listenRequest changes", async () => {
     Object.defineProperty(window, "SpeechRecognition", {
       configurable: true,

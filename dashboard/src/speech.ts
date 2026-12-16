@@ -93,7 +93,12 @@ export function splitSentences(text: string): string[] {
   return sentences;
 }
 
+// What was picked on this visit. localStorage only carries it to the next one,
+// and can be blocked (private mode), so it is not the source of truth.
+let pickedVoiceId: string | null = null;
+
 function savedVoiceId(): string | null {
+  if (pickedVoiceId !== null) return pickedVoiceId;
   try {
     return window.localStorage.getItem(VOICE_STORAGE_KEY);
   } catch {
@@ -131,8 +136,9 @@ export function loadServerVoices(): Promise<void> {
   return serverLoad;
 }
 
-/** For tests: forget what the backend said. */
+/** For tests: forget what the backend said and which voice was picked. */
 export function resetServerVoices(): void {
+  pickedVoiceId = null;
   serverVoices = [];
   serverDefault = null;
   serverLoad = null;
@@ -166,13 +172,15 @@ function chooseVoice(): VoiceChoice {
  */
 let generation = 0;
 let currentAudio: HTMLAudioElement | null = null;
+/** Frees the clip that is playing; also needed when it is cut off. */
+let releaseCurrent: (() => void) | null = null;
 let currentRequests: AbortController | null = null;
 
 export function stopSpeaking(): void {
   generation += 1;
   synth()?.cancel();
   currentAudio?.pause();
-  currentAudio = null;
+  releaseCurrent?.();
   currentRequests?.abort();
   currentRequests = null;
 }
@@ -204,6 +212,19 @@ export function speak(text: string, onDone?: () => void): void {
   }
 }
 
+/**
+ * Longest wait for one clip before the browser's voice takes over. Clips take
+ * 1-3 s; the first one after a start also waits for the voice model to load.
+ */
+export const CLIP_TIMEOUT_MS = 12_000;
+
+function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timed out")), ms);
+    work.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
 function speakWithServer(
   sentences: string[],
   voiceId: string,
@@ -217,8 +238,13 @@ function speakWithServer(
     clip.catch(() => {}); // awaited below; this only marks it handled
     return clip;
   };
+  // A clip can report the same failure twice (an error event and a rejected
+  // play()); the rest of the reply must be spoken once.
+  let fellBack = false;
   const fallBack = (from: number, error?: unknown) => {
-    if (generation !== myGeneration) return;
+    if (generation !== myGeneration || fellBack) return;
+    fellBack = true;
+    requests.abort();
     // The backend lost its voice (restarted without it): stop asking.
     if (error instanceof SpeechServiceError && error.status === 503) {
       serverVoices = [];
@@ -238,7 +264,7 @@ function speakWithServer(
     const at = index;
     let clip: Blob;
     try {
-      clip = await next;
+      clip = await withDeadline(next, CLIP_TIMEOUT_MS);
     } catch (error) {
       fallBack(at, error);
       return;
@@ -250,10 +276,17 @@ function speakWithServer(
     const url = URL.createObjectURL(clip);
     const audio = new Audio(url);
     currentAudio = audio;
+    let released = false;
     const release = () => {
+      if (released) return;
+      released = true;
       URL.revokeObjectURL(url);
-      if (currentAudio === audio) currentAudio = null;
+      if (currentAudio === audio) {
+        currentAudio = null;
+        releaseCurrent = null;
+      }
     };
+    releaseCurrent = release;
     audio.onended = () => {
       release();
       void playNext();
@@ -366,6 +399,7 @@ export function useVoices(): {
   }, []);
 
   function selectVoice(id: string) {
+    pickedVoiceId = id;
     try {
       window.localStorage.setItem(VOICE_STORAGE_KEY, id);
     } catch {

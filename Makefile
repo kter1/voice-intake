@@ -44,10 +44,23 @@ SHA256_kokoro-v1.0.onnx := 7d5df8ecf7d4b1878015a32686053fd0eebe2bc377234608764cc
 SHA256_voices-v1.0.bin := bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d
 NODE_DEPS_STAMP := dashboard/node_modules/.deps-installed
 
+# Which Python an interpreter is. Inside .venv it names the one .venv was built
+# from. Compared only when PYTHON=... is given, so a plain `make` never rebuilds
+# an environment that was made with a chosen interpreter.
+PY_ID := -c 'import os, sys; print("%d.%d.%d" % sys.version_info[:3], os.path.realpath(sys.base_prefix))'
+ifneq ($(origin PYTHON),file)
+ifneq ($(shell $(PYTHON) $(PY_ID) 2>/dev/null),$(shell $(PY) $(PY_ID) 2>/dev/null))
+PYTHON_CHANGED := FORCE
+endif
+endif
+
 RUN_STACK := PY=$(PY) bash scripts/run-stack.sh
 
-OLLAMA_BASE_URL ?= http://localhost:11434
-OLLAMA_MODEL ?= llama3.1:8b
+# In demo-local a local model words the replies. Turn it off with
+#   make demo-local NATURAL_REPLIES=false
+# OLLAMA_BASE_URL and OLLAMA_MODEL are not set here: run-stack.sh and the
+# backend read them from the environment, then .env, then the app's defaults.
+NATURAL_REPLIES ?= true
 
 ifdef API_KEY
   BACKEND_AUTH_ENV := API_KEY=$(API_KEY)
@@ -104,12 +117,19 @@ demo:
 # replies (about 2 s each on an M2) and answer side questions from the demo
 # practice facts. Letting an 8B model drive the whole call stalled in testing.
 # `make dev-ollama` still runs that model-led path for engineering work.
-demo-local: install install-voice
+# The neural voice is optional here: without it the browser's voice is used.
+demo-local: install
+	@if $(PY) -c 'import sys; from voice_intake.config import Settings; sys.exit(not Settings().tts_enabled)'; then \
+		$(MAKE) --no-print-directory install-voice || { \
+			echo ""; \
+			echo "  NATURAL VOICE IS OFF FOR THIS RUN: it could not be installed (see above)."; \
+			echo "  The demo still works, with the browser's own voice."; \
+			echo "  To try again: check your internet connection and run this command again."; \
+		}; \
+	fi
 	@echo ""
-	@echo "  Starting Voice Intake DEMO-LOCAL (no API cost, everything runs on this computer)"
-	@echo "  Booking steps: scripted.  Replies: worded by $(OLLAMA_MODEL).  Voice: Kokoro."
-	env OLLAMA=optional DEMO_ROUTER=true NATURAL_REPLIES=true MOCK_LLM=true LLM_PROVIDER=ollama \
-		OLLAMA_BASE_URL='$(OLLAMA_BASE_URL)' OLLAMA_MODEL='$(OLLAMA_MODEL)' \
+	@echo "  Starting Voice Intake DEMO-LOCAL (no API cost; the AI model and voice run on this computer)"
+	env OLLAMA=optional DEMO_ROUTER=true NATURAL_REPLIES=$(NATURAL_REPLIES) MOCK_LLM=true LLM_PROVIDER=ollama \
 		POLICY_PROFILE=demo MOCK_RAG=true CHROMA_PATH=':memory:' \
 		RAG_SEED_PATH='data/rag_seed/demo_practice' \
 		$(BACKEND_DEMO_BASE) $(BACKEND_AUTH_ENV) $(DASHBOARD_AUTH_ENV) \
@@ -148,7 +168,7 @@ $(RAG_DEPS_STAMP): $(PY_DEPS_STAMP)
 	$(PY) -m pip install -q -e ".[dev,rag]"
 	@touch $@
 
-$(PY_DEPS_STAMP): pyproject.toml
+$(PY_DEPS_STAMP): pyproject.toml $(PYTHON_CHANGED)
 	@command -v $(PYTHON) >/dev/null 2>&1 || \
 		(echo ""; \
 		 echo "  ERROR: $(PYTHON) not found."; \
@@ -161,7 +181,7 @@ $(PY_DEPS_STAMP): pyproject.toml
 		 exit 1)
 	@want=$$($(PYTHON) -c 'import sys; print("%d.%d" % sys.version_info[:2])'); \
 	have=$$($(PY) -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true); \
-	if [ "$$want" != "$$have" ]; then \
+	if [ "$$want" != "$$have" ] || [ -n "$(PYTHON_CHANGED)" ]; then \
 		echo "Creating $(VENV) with Python $$want..."; \
 		rm -rf $(VENV) && $(PYTHON) -m venv $(VENV) || exit 1; \
 	fi
@@ -173,7 +193,7 @@ $(PY_DEPS_STAMP): pyproject.toml
 $(NODE_DEPS_STAMP): dashboard/package.json dashboard/package-lock.json
 	@node scripts/check-node.js 2>/dev/null || \
 		(echo ""; \
-		 echo "  ERROR: this project needs Node.js 20.19 or newer (found: $$(node --version 2>/dev/null || echo none))."; \
+		 echo "  ERROR: this project needs Node.js 20.19+ (20.x) or 22.12 or newer (found: $$(node --version 2>/dev/null || echo none))."; \
 		 echo "  macOS:  brew install node"; \
 		 echo "  Then run the same command again."; \
 		 echo ""; \
@@ -202,9 +222,8 @@ dev-real: install-rag
 # dev ollama (local Ollama model, no remote API key needed)
 dev-ollama: install
 	@echo ""
-	@echo "  Starting Voice Intake with local Ollama ($(OLLAMA_MODEL) leads the call)"
+	@echo "  Starting Voice Intake with local Ollama (the model leads the call)"
 	env LLM_PROVIDER=ollama MOCK_LLM=false OLLAMA=required \
-		OLLAMA_BASE_URL='$(OLLAMA_BASE_URL)' OLLAMA_MODEL='$(OLLAMA_MODEL)' \
 		$(BACKEND_DEV_BASE) $(BACKEND_AUTH_ENV) $(DASHBOARD_AUTH_ENV) \
 		BACKEND_LOG_LEVEL=warning $(RUN_STACK)
 
@@ -229,3 +248,7 @@ clean:
 	find . -name "__pycache__" -not -path "./.venv/*" -exec rm -rf {} + 2>/dev/null; true
 	find . -name "*.pyc" -not -path "./.venv/*" -delete 2>/dev/null; true
 	@echo "Done."
+
+# A prerequisite that is always out of date (see PYTHON_CHANGED).
+.PHONY: FORCE
+FORCE:

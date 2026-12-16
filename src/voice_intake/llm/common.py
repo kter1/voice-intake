@@ -63,10 +63,16 @@ _INJECTION_PATTERNS = [
 # consumed by in-process deterministic components (DemoRouter field
 # extraction) that need the raw spans. Order matters: phone numbers first so
 # separator-free ones aren't half-consumed as generic digit blocks.
+# IDs as callers say them: "AB12345678", "W123 456 789", "1 2 3 4 5 6 7".
+_GROUPED_ID_RE = re.compile(r"\b[A-Za-z]{0,4}\d(?:[\s-]?\d){5,}[A-Za-z]{0,3}\b")
+# Letters and digits mixed, at least four digits: "1EG4-TE5-MK73".
+_MIXED_ID_RE = re.compile(r"\b(?=(?:[A-Za-z-]*\d){4})(?=[\d-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9-]{5,}\b")
 _PHI_SPAN_PATTERNS = (
     ("CALLBACK_NUMBER", PHONE_RE),
     ("DOB", DOB_RE),
     ("MEMBER_ID", DIGIT_BLOCK_RE),
+    ("MEMBER_ID", _MIXED_ID_RE),
+    ("MEMBER_ID", _GROUPED_ID_RE),
 )
 
 OAI_PROPOSE_TOOL = {

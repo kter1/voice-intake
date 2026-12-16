@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -89,14 +90,42 @@ def test_demo_local_target_scripts_steps_and_lets_ollama_word_replies():
     block = _target_block("demo-local")
 
     assert "DEMO_ROUTER=true" in block
-    assert "NATURAL_REPLIES=true" in block
+    assert "NATURAL_REPLIES=$(NATURAL_REPLIES)" in block
+    assert "NATURAL_REPLIES ?= true" in _makefile()
     assert "LLM_PROVIDER=ollama" in block
-    assert "OLLAMA_MODEL='$(OLLAMA_MODEL)'" in block
     assert "RAG_SEED_PATH='data/rag_seed/demo_practice'" in block
 
 
-def test_demo_local_installs_the_neural_voice():
-    assert "install-voice" in _prerequisites("demo-local")
+def test_demo_local_tries_the_neural_voice_but_starts_without_it():
+    # As a prerequisite, a failed voice download would stop the whole demo.
+    assert "install-voice" not in _prerequisites("demo-local")
+    assert "install-voice || {" in _target_block("demo-local")
+
+
+@pytest.mark.parametrize("target", ["demo-local", "dev-ollama"])
+def test_ollama_settings_are_left_to_the_app(target):
+    # Injecting Makefile defaults would override what .env says.
+    block = _target_block(target)
+    assert "OLLAMA_MODEL" not in block and "OLLAMA_BASE_URL" not in block
+
+
+def test_bare_make_still_runs_the_demo():
+    targets = re.findall(r"^([A-Za-z][\w-]*):(?!=)", _makefile(), re.MULTILINE)
+    assert targets[0] == "demo"
+
+
+@pytest.mark.parametrize(
+    "version, ok",
+    [("20.18.0", False), ("20.19.0", True), ("21.7.3", False), ("22.11.0", False),
+     ("22.12.0", True), ("24.1.0", True)],
+)
+def test_node_check_matches_what_vite_supports(version, ok):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed")
+    script = Path("scripts/check-node.js").read_text(encoding="utf-8")
+    fake = f"Object.defineProperty(process, 'versions', {{ value: {{ node: '{version}' }} }});\n"
+    assert (subprocess.run([node, "-e", fake + script]).returncode == 0) is ok
 
 
 def test_voice_downloads_are_checksum_verified():

@@ -983,3 +983,48 @@ def test_propose_through_validator_no_rejection_on_happy_path(
             f"Rejected at {state.value}: template={proposal.template_id}, "
             f"transition={proposal.requested_transition.value}"
         )
+
+
+# ── Review fixes: polite non-answers, self-pay questions, after booking ──────
+
+
+@pytest.mark.parametrize("said", ["Yes, please", "Sure, thank you", "Okay thanks", "Thank you so much"])
+def test_polite_words_are_not_a_name(demo_router_with_store, session_id, said):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.IDENTITY_CAPTURE, said, session_id), "turn-1"
+    )
+    assert proposal.template_id == "patient_name_prompt"
+    assert proposal.requested_transition == CallState.IDENTITY_CAPTURE
+    assert demo_router_with_store._pending == {}
+
+
+@pytest.mark.parametrize("said, name", [("Sure, it's Jordan Rivera", "Jordan Rivera"), ("Grace Great", "Grace Great")])
+def test_a_name_after_polite_words_is_kept(demo_router_with_store, session_id, said, name):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.IDENTITY_CAPTURE, said, session_id), "turn-1"
+    )
+    assert demo_router_with_store._pending[proposal.proposal_id].patient_name == name
+
+
+@pytest.mark.parametrize(
+    "said, status",
+    [
+        ("Can I pay out of pocket instead of using Aetna?", InsuranceNetworkStatus.NOT_PROVIDED),
+        ("Do you take Aetna?", InsuranceNetworkStatus.IN_NETWORK),
+    ],
+)
+def test_self_pay_question_naming_a_plan_stays_self_pay(demo_router_with_store, session_id, said, status):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.INSURANCE, said, session_id), "turn-1"
+    )
+    assert demo_router_with_store._pending[proposal.proposal_id].insurance_network_status == status
+
+
+def test_thank_you_after_booking_closes_the_call(demo_router_with_store, session_id):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.DISPOSITION, "Thank you", session_id), "turn-1"
+    )
+    assert proposal.template_id == "closing_prompt"
+    assert proposal.requested_transition == CallState.CLOSE
+    template = DEFAULT_TEMPLATE_BUNDLE.template_for("closing_prompt")
+    assert CallState.DISPOSITION in template.allowed_states

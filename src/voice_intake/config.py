@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -50,7 +51,8 @@ class Settings(BaseSettings):
     tts_voice: str = "af_heart"
     llm_chat_completions_path: str = "/v1/chat/completions"
     llm_timeout_seconds: float = 8.0
-    llm_max_retries: int = 3
+    # 0 means one attempt. Negative values would mean no attempt at all.
+    llm_max_retries: int = Field(default=3, ge=0)
     api_key: str = ""
     stream_auth_secret: str = ""
     audit_hmac_secret: str = ""
@@ -63,6 +65,9 @@ class Settings(BaseSettings):
     patient_lookup_csv: str = ""
     # CORS (comma-separated origins added to the defaults localhost:5173 + 4173)
     cors_origins: list[str] = []
+    # Where scripts/run-stack.sh is serving the dashboard, added to the origins
+    # above. Set by the launcher when port 5173 is taken.
+    dashboard_origin: str = ""
     # Telephony - Twilio (Phase 8)
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""

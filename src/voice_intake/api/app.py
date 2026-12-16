@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from voice_intake.api.middleware import APIKeyMiddleware
+from voice_intake.api.middleware import HEALTH_PATH, APIKeyMiddleware
 from voice_intake.api.routers import (
     audit,
     capabilities,
@@ -227,6 +227,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     cors_origins = ["http://localhost:5173", "http://localhost:4173"] + list(
         getattr(runtime_settings, "cors_origins", [])
     )
+    if runtime_settings.dashboard_origin:
+        cors_origins.append(runtime_settings.dashboard_origin)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
@@ -244,6 +246,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(telephony.router)
     app.include_router(capabilities.router)
     app.include_router(tts.router)
+
+    @app.get(HEALTH_PATH, include_in_schema=False)
+    async def healthz() -> dict[str, str]:
+        """Answers once startup has finished. Open without the API key."""
+        return {"status": "ok"}
 
     @app.websocket("/ws/supervisors")
     async def supervisors_ws(websocket: WebSocket) -> None:

@@ -7,8 +7,9 @@
 # everything a person would otherwise have to sort out by hand:
 #
 #   1. Ollama (OLLAMA=required or optional). Uses a running Ollama if one
-#      answers. Otherwise starts its own on :11435 and stops it on exit, which
-#      also works when the Ollama app can't read models on an external drive.
+#      answers. Otherwise starts its own on a free port from :11435 and stops it
+#      on exit, which also works when the Ollama app can't read models on an
+#      external drive. Never relies on one another checkout started.
 #      Downloads the model if it is missing and loads it before saying ready.
 #      OLLAMA=optional (demo-local): if Ollama can't be used, say why and how to
 #      fix it, and run with the scripted wording instead of failing.
@@ -25,8 +26,11 @@
 #   BACKEND_LOG_LEVEL      uvicorn log level (default: info)
 #   BACKEND_READY_TIMEOUT  seconds to wait for the backend (default: 300)
 #   OLLAMA                 required | optional | empty (not used)
-#   OLLAMA_BASE_URL        Ollama to try first (default: http://localhost:11434)
-#   OLLAMA_MODEL           model to use (default: llama3.1:8b)
+#   OLLAMA_BASE_URL        Ollama to try first  \ read the way the backend does:
+#   OLLAMA_MODEL           model to use         / environment, .env, then defaults
+#   NATURAL_REPLIES        false with OLLAMA=optional: don't use Ollama at all
+#   BACKEND_HOST           address the backend listens on (default: 127.0.0.1,
+#                          this computer only)
 #   OPEN_PATH              page to open (default: /demo)
 #   OPEN_BROWSER           0 to not open a browser (default: 1)
 #
@@ -40,9 +44,7 @@ PY="${PY:-.venv/bin/python}"
 LOG_LEVEL="${BACKEND_LOG_LEVEL:-info}"
 READY_TIMEOUT="${BACKEND_READY_TIMEOUT:-300}"
 OLLAMA_MODE="${OLLAMA:-}"
-OLLAMA_URL="${OLLAMA_BASE_URL:-http://localhost:11434}"
-OLLAMA_MODEL="${OLLAMA_MODEL:-llama3.1:8b}"
-PRIVATE_OLLAMA_PORT=11435
+BACKEND_HOST="${BACKEND_HOST:-127.0.0.1}"
 OPEN_PATH="${OPEN_PATH:-/demo}"
 OPEN_BROWSER="${OPEN_BROWSER:-1}"
 RUN_DIR="$ROOT/.run"
@@ -85,12 +87,33 @@ ours() {
   return 1
 }
 
-# Stop $1, giving it $2 tenths of a second (default 5 s) to finish cleanly.
+# Every process started by $1, directly or not.
+descendants() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null || true); do
+    echo "$child"
+    descendants "$child"
+  done
+}
+
+any_alive() {
+  local pid
+  for pid in "$@"; do
+    if kill -0 "$pid" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+
+# Stop $1 and everything it started, giving them $2 tenths of a second (default
+# 5 s) to finish cleanly. uvicorn --reload serves from a child process, which
+# would outlive its parent if only the parent were killed.
 stop_pid() {
+  local i=0 pid tree
+  tree="$1 $(descendants "$1" | tr '\n' ' ')"
   kill "$1" 2>/dev/null || true
-  local i=0
-  while kill -0 "$1" 2>/dev/null && [ "$i" -lt "${2:-50}" ]; do sleep 0.1; i=$((i + 1)); done
-  kill -9 "$1" 2>/dev/null || true
+  # shellcheck disable=SC2086  # a list of PIDs
+  while any_alive $tree && [ "$i" -lt "${2:-50}" ]; do sleep 0.1; i=$((i + 1)); done
+  for pid in $tree; do kill -9 "$pid" 2>/dev/null || true; done
 }
 
 # True if the server on port $1 is process $2 (or if that can't be checked).
@@ -108,6 +131,16 @@ saved_pid() {
   case "$(ps -o command= -p "$pid" 2>/dev/null || true)" in
     *"$2"*) if [ "$(process_cwd "$pid")" = "$ROOT" ]; then echo "$pid"; fi ;;
   esac
+  return 0
+}
+
+# Print the first port from $1 on that nothing uses. Prints nothing if none.
+free_port() {
+  local port="$1" last=$(( $1 + 20 ))
+  while [ "$port" -le "$last" ]; do
+    if ! port_in_use "$port"; then echo "$port"; return 0; fi
+    port=$((port + 1))
+  done
   return 0
 }
 
@@ -133,31 +166,45 @@ claim_port() {
 backend_pid=""
 dashboard_pid=""
 ollama_pid=""
+helper_pid=""
 release_model=""
 cleanup() {
   trap - EXIT INT TERM
   local pid running=""
-  for pid in "$dashboard_pid" "$backend_pid" "$ollama_pid"; do
+  for pid in "$helper_pid" "$dashboard_pid" "$backend_pid" "$ollama_pid"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then running=1; fi
   done
-  [ -z "$running" ] && return 0
-  echo ""
-  say "Stopping..."
-  for pid in "$dashboard_pid" "$backend_pid" "$ollama_pid"; do
-    if [ -n "$pid" ]; then stop_pid "$pid"; fi
-  done
+  if [ -n "$running" ]; then
+    echo ""
+    say "Stopping..."
+    for pid in "$helper_pid" "$dashboard_pid" "$backend_pid" "$ollama_pid"; do
+      if [ -n "$pid" ]; then stop_pid "$pid"; fi
+    done
+  fi
+  # These also apply when startup failed before any server was running.
   if [ "$(cat "$RUN_DIR/launcher.pid" 2>/dev/null || true)" = "$$" ]; then
-    rm -f "$RUN_DIR/launcher.pid" "$RUN_DIR/ollama.pid"
+    rm -f "$RUN_DIR/launcher.pid" "$RUN_DIR/ollama.pid" "$RUN_DIR/ollama.port"
   fi
   if [ -n "$release_model" ] && [ -z "$ollama_pid" ]; then
     # Someone else's Ollama: let it unload the model after its usual 5 minutes.
     curl -sf -m 5 -o /dev/null "$OLLAMA_URL/api/generate" \
       -d "{\"model\":\"$OLLAMA_MODEL\",\"keep_alive\":\"5m\"}" 2>/dev/null || true
   fi
-  say "Stopped. Run the same command to start again."
+  if [ -n "$running" ]; then say "Stopped. Run the same command to start again."; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+
+# Run a long command in the background and wait for it. bash handles Ctrl-C, or
+# a second launch asking this one to stop, only between foreground commands.
+interruptible() {
+  local status=0
+  "$@" &
+  helper_pid=$!
+  wait "$helper_pid" || status=$?
+  helper_pid=""
+  return "$status"
+}
 
 # ── Already running? Stop that one first ────────────────────────────────────
 # Before Ollama: the other run would otherwise take its Ollama down with it
@@ -200,22 +247,46 @@ app_name() {
   esac
 }
 
+# The Ollama address and model the backend will use (Settings reads the
+# environment, then .env, then its defaults), so both always agree.
+OLLAMA_URL=""
+read_ollama_settings() {
+  local model=""
+  { read -r OLLAMA_URL; read -r model; } <<EOF || true
+$("$PY" -c 'from voice_intake.config import Settings
+s = Settings()
+print(s.ollama_base_url)
+print(s.ollama_model)' 2>/dev/null || true)
+EOF
+  OLLAMA_URL="${OLLAMA_URL:-http://localhost:11434}"
+  OLLAMA_URL="${OLLAMA_URL%/}"
+  OLLAMA_MODEL="${model:-llama3.1:8b}"
+}
+
 # Leaves OLLAMA_URL pointing at a working Ollama with the model loaded, or
 # sets OLLAMA_PROBLEM (one line) and OLLAMA_FIX (numbered steps), returns 1.
 OLLAMA_PROBLEM=""
 OLLAMA_FIX=""
 ensure_ollama() {
-  local bin dir volume waited private="http://127.0.0.1:$PRIVATE_OLLAMA_PORT"
+  local bin dir volume waited port private="" leftover
   bin="$(ollama_bin)"
+  # One this checkout started in a run that crashed. An Ollama on :11435 that is
+  # not ours may belong to another checkout, which stops it when it exits.
+  leftover="$(saved_pid ollama.pid "ollama serve")"
+  if [ -n "$leftover" ]; then
+    port="$(cat "$RUN_DIR/ollama.port" 2>/dev/null || true)"
+    case "$port" in ''|*[!0-9]*) ;; *) private="http://127.0.0.1:$port" ;; esac
+  fi
 
   if http_ok "$OLLAMA_URL/api/tags"; then
     say "Using the Ollama already running at $OLLAMA_URL."
-  elif http_ok "$private/api/tags"; then
+    if [ -n "$leftover" ] && [ "$private" != "$OLLAMA_URL" ]; then stop_pid "$leftover"; fi
+  elif [ -n "$private" ] && http_ok "$private/api/tags"; then
     OLLAMA_URL="$private"
-    # Left over from a run that crashed: ours to stop at the end.
-    ollama_pid="$(saved_pid ollama.pid "ollama serve")"
-    say "Using the Ollama already running at $OLLAMA_URL."
+    ollama_pid="$leftover"
+    say "Using the Ollama left running by an earlier run at $OLLAMA_URL."
   else
+    if [ -n "$leftover" ]; then stop_pid "$leftover"; fi
     if [ -z "$bin" ]; then
       OLLAMA_PROBLEM="Ollama is not installed."
       OLLAMA_FIX="1. Install it:  brew install --cask ollama
@@ -235,13 +306,22 @@ ensure_ollama() {
         fi
         ;;
     esac
+    port="$(free_port 11435)"
+    if [ -z "$port" ]; then
+      OLLAMA_PROBLEM="Every port from 11435 to 11455 is in use, so Ollama can't start."
+      OLLAMA_FIX="1. Restart your computer.
+  2. Run this command again."
+      return 1
+    fi
+    private="http://127.0.0.1:$port"
     mkdir -p "$dir" 2>/dev/null || true
     say "Starting Ollama (models in $dir)..."
     say "If macOS asks to allow access to a removable volume, click Allow."
-    OLLAMA_HOST="127.0.0.1:$PRIVATE_OLLAMA_PORT" OLLAMA_MODELS="$dir" OLLAMA_KEEP_ALIVE=-1 \
+    OLLAMA_HOST="127.0.0.1:$port" OLLAMA_MODELS="$dir" OLLAMA_KEEP_ALIVE=-1 \
       "$bin" serve >"$RUN_DIR/ollama.log" 2>&1 &
     ollama_pid=$!
     echo "$ollama_pid" >"$RUN_DIR/ollama.pid"
+    echo "$port" >"$RUN_DIR/ollama.port"
     waited=0
     until http_ok "$private/api/tags"; do
       if ! kill -0 "$ollama_pid" 2>/dev/null; then
@@ -271,12 +351,7 @@ ensure_ollama() {
 
   if ! has_model "$OLLAMA_URL"; then
     say "Downloading the AI model $OLLAMA_MODEL (about 5 GB, only the first time)..."
-    if [ -n "$bin" ]; then
-      OLLAMA_HOST="${OLLAMA_URL#http://}" "$bin" pull "$OLLAMA_MODEL" || true
-    else
-      curl -sf "$OLLAMA_URL/api/pull" -d "{\"model\":\"$OLLAMA_MODEL\",\"stream\":false}" \
-        >/dev/null 2>&1 || true
-    fi
+    interruptible "$PY" scripts/pull_model.py "$OLLAMA_URL" "$OLLAMA_MODEL" || true
     if ! has_model "$OLLAMA_URL"; then
       OLLAMA_PROBLEM="The AI model $OLLAMA_MODEL could not be downloaded."
       OLLAMA_FIX="1. Check your internet connection and that about 5 GB of disk is free.
@@ -286,7 +361,7 @@ ensure_ollama() {
   fi
 
   say "Loading the AI model $OLLAMA_MODEL (can take a minute the first time)..."
-  if ! curl -sf -m 300 -o /dev/null "$OLLAMA_URL/api/generate" \
+  if ! interruptible curl -sf -m 300 -o /dev/null "$OLLAMA_URL/api/generate" \
       -d "{\"model\":\"$OLLAMA_MODEL\",\"keep_alive\":\"-1m\"}" 2>/dev/null; then
     OLLAMA_PROBLEM="Ollama could not load $OLLAMA_MODEL (probably not enough free memory)."
     OLLAMA_FIX="1. Quit other large apps (browsers with many tabs, other AI apps).
@@ -297,7 +372,16 @@ ensure_ollama() {
 }
 
 AI_STATUS=""
+if [ "$OLLAMA_MODE" = optional ]; then
+  case "${NATURAL_REPLIES:-true}" in
+    false|False|FALSE|0|no|off)
+      OLLAMA_MODE=""
+      AI_STATUS="AI wording: off, as you asked (NATURAL_REPLIES=${NATURAL_REPLIES:-})."
+      ;;
+  esac
+fi
 if [ -n "$OLLAMA_MODE" ]; then
+  read_ollama_settings
   echo ""
   if ensure_ollama; then
     # Keep the model loaded while the demo runs, so a call after a long break
@@ -343,23 +427,21 @@ if [ "$BACKEND_PORT" != 8000 ]; then
 fi
 if [ "$DASHBOARD_PORT" != 5173 ]; then
   say "Port 5173 is used by another program, so the dashboard uses $DASHBOARD_PORT."
-  if [ -z "${CORS_ORIGINS:-}" ]; then
-    export CORS_ORIGINS="[\"http://localhost:$DASHBOARD_PORT\"]"
-  fi
+  export DASHBOARD_ORIGIN="http://localhost:$DASHBOARD_PORT"
 fi
 export VITE_API_BASE="${VITE_API_BASE:-http://localhost:$BACKEND_PORT}"
 
 # ── Backend ─────────────────────────────────────────────────────────────────
 echo ""
 "$PY" -m uvicorn voice_intake.api.app:app \
-  --host 0.0.0.0 --port "$BACKEND_PORT" \
+  --host "$BACKEND_HOST" --port "$BACKEND_PORT" \
   --reload --reload-dir src \
   --log-level "$LOG_LEVEL" &
 backend_pid=$!
 
 say "Waiting for the backend on :$BACKEND_PORT (the first start can take a few minutes)..."
 waited=0
-until http_ok "http://127.0.0.1:$BACKEND_PORT/capabilities" 2; do
+until http_ok "http://127.0.0.1:$BACKEND_PORT/healthz" 2; do
   if ! kill -0 "$backend_pid" 2>/dev/null; then
     echo ""
     say "CANNOT START: the backend stopped during startup. The reason is in the lines above."
@@ -412,6 +494,8 @@ say "READY:  $PAGE"
 if [ -n "$AI_STATUS" ]; then say "$AI_STATUS"; fi
 say "Use Google Chrome (it can hear your microphone). Allow the microphone"
 say "when Chrome asks, then press Start the call."
+say "Chrome sends what you say to Google to turn it into text, so use made-up"
+say "names and dates, or type instead."
 say "Press Ctrl-C here to stop."
 rule
 echo ""

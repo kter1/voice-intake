@@ -64,8 +64,13 @@ class KokoroTTS:
             engine = Kokoro(str(self.model_path), str(self.voices_path))
             available = set(engine.get_voices())
             self._voices = tuple(v for v in CURATED_VOICES if v.id in available)
-            if self.default_voice not in available and self._voices:
-                self.default_voice = self._voices[0].id
+            if self.default_voice not in {v.id for v in self._voices}:
+                if self.default_voice in available:
+                    # TTS_VOICE names an installed voice outside the short list.
+                    chosen = TTSVoice(self.default_voice, self.default_voice)
+                    self._voices = (chosen, *self._voices)
+                elif self._voices:
+                    self.default_voice = self._voices[0].id
             self._engine = engine
         return self._engine
 

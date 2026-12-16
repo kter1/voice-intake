@@ -37,6 +37,7 @@ export const TEMPLATE_CONTENT: Record<string, string> = {
   readback_confirmation: "I have your {{field_label}} ending in {{masked_value}}. Is that right?",
   identity_threshold_denial: "I'm sorry, I can't continue until a staff member joins the call.",
   hold_message: "Just one moment, please.",
+  timeout_retry_prompt: "Sorry, I missed that. Could you say it again, please?",
   emergency_redirect:
     "This sounds like an emergency. Please dial 911 now or seek emergency care " +
     "immediately. I'll stop the intake and alert staff.",
@@ -102,6 +103,9 @@ interface Message {
 }
 
 const STATE_FINAL = new Set(["close", "consent_declined", "human_takeover", "emergency_exit"]);
+// Once booked, the assistant has said goodbye: don't open the microphone again.
+// Typing still works, and any reply closes the call.
+const HANDS_FREE_OVER = new Set([...STATE_FINAL, "disposition"]);
 
 // ── Appointment panel ─────────────────────────────────────────────────────────
 
@@ -201,6 +205,12 @@ export function DemoPage() {
   const [appointment, setAppointment] = useState<AppointmentRequest | null>(null);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [voiceOn, setVoiceOn] = useState(true);
+  // Replies arrive seconds after they were asked for, so they check the current
+  // choice (and that the page is still open), not the one from back then.
+  const voiceOnRef = useRef(true);
+  const pageOpenRef = useRef(true);
+  // Gives the turn back to the caller once the reply being spoken is over.
+  const handBackRef = useRef<(() => void) | null>(null);
   const { voices, selectedId, selectVoice } = useVoices();
   // Hands-free turn-taking: once the caller talks to the assistant, the mic
   // reopens by itself after each spoken reply, like a phone call.
@@ -217,6 +227,14 @@ export function DemoPage() {
   }, []);
 
   useEffect(() => {
+    pageOpenRef.current = true;
+    return () => {
+      pageOpenRef.current = false;
+      interruptSpeech();
+    };
+  }, []);
+
+  useEffect(() => {
     if (hasStarted.current) return;
     hasStarted.current = true;
     startSession();
@@ -228,17 +246,42 @@ export function DemoPage() {
 
   // Speak an assistant reply, then hand the turn back to the caller.
   function replyAloud(text: string, state: string) {
+    if (!pageOpenRef.current) return;
     const handBack = () => {
-      if (lastInputRef.current === "voice" && !STATE_FINAL.has(state)) {
+      handBackRef.current = null;
+      if (lastInputRef.current === "voice" && !HANDS_FREE_OVER.has(state)) {
         setListenRequest((n) => n + 1);
       }
     };
-    if (voiceOn) speak(text, handBack);
+    handBackRef.current = handBack;
+    if (voiceOnRef.current) speak(text, handBack);
     else handBack();
   }
 
-  async function startSession() {
+  // The caller talked over the reply, reset, or left: nothing to hand back.
+  function interruptSpeech() {
+    handBackRef.current = null;
     stopSpeaking();
+  }
+
+  // Muting or changing the voice mid-reply cuts the reply short, but it is
+  // still the caller's turn next.
+  function toggleVoice() {
+    const turnOn = !voiceOnRef.current;
+    voiceOnRef.current = turnOn;
+    setVoiceOn(turnOn);
+    if (turnOn) return;
+    stopSpeaking();
+    handBackRef.current?.();
+  }
+
+  function changeVoice(id: string) {
+    selectVoice(id);
+    speak("Hi, this is how I'll sound.", () => handBackRef.current?.());
+  }
+
+  async function startSession() {
+    interruptSpeech();
     const requestId = ++sessionRequestId.current;
     setLoading(true);
     setError(null);
@@ -306,6 +349,8 @@ export function DemoPage() {
       } else if (result.rejection) {
         // Provide humane rejection message instead of raw technical copy
         const rejectionMessages: Record<string, string> = {
+          staff_takeover: "A staff member has joined and will help you from here.",
+          session_changed: "Sorry, I was still on your last answer. Please say that again.",
           llm_timeout: "I'm having trouble responding quickly. Please try again or ask to speak with staff.",
           disallowed_transition: "That request can't be processed right now. Please try something else.",
           invalid_template_id: "I didn't understand that properly. Please try again.",
@@ -358,10 +403,7 @@ export function DemoPage() {
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => {
-              if (voiceOn) stopSpeaking();
-              setVoiceOn((v) => !v);
-            }}
+            onClick={toggleVoice}
             className="text-sm text-gray-500 hover:text-gray-700 border rounded px-3 py-1"
             title="Toggle spoken responses"
           >
@@ -371,10 +413,7 @@ export function DemoPage() {
             <select
               aria-label="Assistant voice"
               value={selectedId ?? ""}
-              onChange={(e) => {
-                selectVoice(e.target.value);
-                speak("Hi, this is how I'll sound.");
-              }}
+              onChange={(e) => changeVoice(e.target.value)}
               className="text-sm text-gray-600 border rounded px-2 py-1 max-w-48"
               title="Assistant voice"
             >
@@ -490,7 +529,7 @@ export function DemoPage() {
                 onTranscript={handleTranscript}
                 disabled={loading || !session}
                 listenRequest={listenRequest}
-                onListenStart={stopSpeaking}
+                onListenStart={interruptSpeech}
               />
             </div>
           ) : (

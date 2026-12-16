@@ -12,11 +12,14 @@ vi.mock("../api", () => {
 });
 
 import { getServerVoices, SpeechServiceError, synthesizeSpeech } from "../api";
+import { act, renderHook } from "@testing-library/react";
 import {
+  CLIP_TIMEOUT_MS,
   loadServerVoices,
   resetServerVoices,
   speak,
   stopSpeaking,
+  useVoices,
   VOICE_STORAGE_KEY,
 } from "../speech";
 
@@ -177,11 +180,59 @@ describe("speaking with the neural voice", () => {
     stopSpeaking();
     expect(FakeAudio.instances[0].paused).toBe(true);
     expect(signal.aborted).toBe(true);
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1); // the cut-off clip is freed
     FakeAudio.instances[0].onended?.();
     await settle();
     expect(FakeAudio.instances).toHaveLength(1);
     expect(onDone).not.toHaveBeenCalled();
     expect(spoken).toEqual([]);
+  });
+});
+
+describe("when a clip goes wrong", () => {
+  it("falls back once when a clip reports the same failure twice", async () => {
+    vi.spyOn(FakeAudio.prototype, "play").mockImplementation(function (this: FakeAudio) {
+      this.onerror?.();
+      return Promise.reject(new Error("NotSupportedError"));
+    });
+    const onDone = vi.fn();
+    speak("Hello there.", onDone);
+    await settle();
+    expect(spoken.map((u) => u.text)).toEqual(["Hello there."]);
+    spoken.forEach((u) => u.onend?.());
+    expect(onDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the browser voice when the backend never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      mockedSynthesize.mockImplementation(() => new Promise(() => {}));
+      const onDone = vi.fn();
+      speak("Hello there. How can I help?", onDone);
+      const signal = mockedSynthesize.mock.calls[0][2] as AbortSignal;
+      await vi.advanceTimersByTimeAsync(CLIP_TIMEOUT_MS - 1);
+      expect(spoken).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(spoken.map((u) => u.text)).toEqual(["Hello there.", "How can I help?"]);
+      expect(signal.aborted).toBe(true);
+      spoken[1].onend?.();
+      expect(onDone).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses the picked voice even when it cannot be saved", async () => {
+    const { result } = renderHook(() => useVoices());
+    await act(settle);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    act(() => result.current.selectVoice("kokoro:am_michael"));
+    speak("Hello there.");
+    await settle();
+    expect(result.current.selectedId).toBe("kokoro:am_michael");
+    expect(mockedSynthesize).toHaveBeenCalledWith("Hello there.", "am_michael", expect.any(AbortSignal));
   });
 });
 

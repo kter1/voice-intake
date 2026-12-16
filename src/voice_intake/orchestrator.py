@@ -259,8 +259,7 @@ class VoiceIntakeOrchestrator:
     def handle_model_timeout_grace(self, session: CallSession) -> VoiceAction:
         """Record a model timeout without escalating.
 
-        Emits the hold_message fallback so the caller's next utterance retries
-        the LLM. State and mode are unchanged; escalation on repeated timeouts
+        Asks the caller to repeat, so their next utterance retries the LLM. State and mode are unchanged; escalation on repeated timeouts
         stays with handle_model_timeout.
         """
         self.audit_store.record_audit_event(
@@ -274,7 +273,7 @@ class VoiceIntakeOrchestrator:
                 affected_fields=[],
                 identity_state=IdentityState.UNVERIFIED,
                 policy_decision_id=None,
-                template_id="hold_message",
+                template_id="timeout_retry_prompt",
                 model_version=None,
                 service_path="orchestrator->tts",
                 before_after_hash="model_timeout_grace",
@@ -283,7 +282,7 @@ class VoiceIntakeOrchestrator:
         )
         return VoiceAction(
             action_type="speak_template",
-            template_id="hold_message",
+            template_id="timeout_retry_prompt",
             allowed_variables={},
             interruptible=True,
             timeout_ms=3000,

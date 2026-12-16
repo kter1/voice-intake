@@ -230,7 +230,6 @@ def test_answers_backed_by_the_cited_fact_pass(answer, fact):
     "answer, fact",
     [
         ("Yes, we're open on Saturdays.", 2),  # contradicts the fact it cites
-        ("We're open Monday through Friday, 9 a.m. to 6 p.m.", 1),  # wrong hours
         ("We don't share prices over the phone.", 4),  # nothing to do with its fact
         ("We're open Saturdays.", 0),  # no fact
         ("We're open Saturdays.", 99),  # no such fact
@@ -239,6 +238,72 @@ def test_answers_backed_by_the_cited_fact_pass(answer, fact):
 )
 def test_answers_not_backed_by_the_cited_fact_are_dropped(answer, fact):
     assert check_answer(answer, FACTS.get(fact)) is None
+
+
+HOURS = "Office hours are Monday through Friday, 8 a.m. to 5 p.m."
+VISIT = "A new-patient visit takes about 45 minutes."
+WALK_IN = "Walk-in visits are not available, so please call to schedule a visit."
+OUT = "For this demo, these insurance plans are out of network: Ambetter, Kaiser, Oscar."
+
+
+@pytest.mark.parametrize(
+    "answer, fact",
+    [
+        ("We're open Monday through Friday, 9 a.m. to 6 p.m.", HOURS),  # wrong hours
+        ("We're open Monday through Friday, 5 a.m. to 8 p.m.", HOURS),  # right numbers, swapped
+        ("The office is open on Saturdays, Sundays, and major holidays.", FACTS.get(2)),
+        ("Parking is not free in the lot next to the building.", FACTS.get(4)),
+        ("Parking isn't free in the lot next to the building.", FACTS.get(4)),
+        ("A new-patient visit takes about 4 minutes.", VISIT),  # "4" is inside "45"
+        ("Walk-in visits are available.", WALK_IN),
+        ("Kaiser is in network.", OUT),
+        ("Yes, it is.", FACTS.get(4)),  # yes to what?
+    ],
+)
+def test_an_answer_that_changes_its_fact_is_replaced_by_the_fact(answer, fact):
+    """Sharing the fact's words is not agreeing with it. The caller hears the
+    fact itself, never the altered version."""
+    assert check_answer(answer, fact) == fact
+
+
+@pytest.mark.parametrize(
+    "answer, fact, spoken",
+    [
+        ("We're closed on Saturdays.", FACTS.get(2), "We're closed on Saturdays."),
+        ("We're open Monday through Friday, 8 AM to 5 PM.", HOURS,
+         "We're open Monday through Friday, 8 AM to 5 PM."),
+        ("Yes, parking is free.", FACTS.get(4), "Parking is free."),
+        ("A new-patient visit takes about 45 minutes.", VISIT, VISIT),
+    ],
+)
+def test_a_faithful_rewording_is_still_spoken(answer, fact, spoken):
+    assert check_answer(answer, fact) == spoken
+
+
+def test_every_shipped_fact_can_be_spoken_as_is():
+    for fact in load_practice_facts("data/rag_seed/demo_practice").sentences:
+        assert guard_spoken_text(fact)[0] == fact
+
+
+def test_unreadable_facts_file_is_skipped(tmp_path):
+    (tmp_path / "old.txt").write_bytes("Café hours vary.".encode("latin-1"))
+    (tmp_path / "ok.txt").write_text("Parking is free.", encoding="utf-8")
+    sentences = load_practice_facts(tmp_path).sentences
+    assert "Parking is free." in sentences
+    assert not any("hours vary" in s for s in sentences)
+
+
+@pytest.mark.parametrize(
+    "spoken_id", ["AB12345678", "W123 456 789", "123 456 789", "1 2 3 4 5 6 7", "1EG4-TE5-MK73"]
+)
+def test_member_ids_never_reach_the_model(spoken_id):
+    text = format_conversation([("caller", f"I need a checkup, my member ID is {spoken_id}")])
+    assert text == "CALLER: I need a checkup, my member ID is [MEMBER_ID]"
+
+
+def test_redaction_leaves_ordinary_numbers_alone():
+    said = "I'm free after 3:30 on the 12th, room 204, and it has hurt for 10 days"
+    assert format_conversation([("caller", said)]) == f"CALLER: {said}"
 
 
 def test_conversation_sent_to_the_model_has_phi_redacted():

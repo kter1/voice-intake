@@ -190,6 +190,20 @@ export function VoiceInputPanel({
     setInterimText("");
   }
 
+  // Leaving voice mode drops what was heard so far: the caller chose to type
+  // it instead, so the pause timer must not send it as well.
+  function switchToText() {
+    clearPauseTimer();
+    shouldSubmitOnEndRef.current = false;
+    accumulatedRef.current = "";
+    pendingListenRef.current = false;
+    recognitionRef.current?.abort();
+    recognitionRef.current = null;
+    setListening(false);
+    setInterimText("");
+    setForceText(true);
+  }
+
   function handleMicClick() {
     if (disabled) return;
     if (listening) {
@@ -248,7 +262,7 @@ export function VoiceInputPanel({
           or{" "}
           <button
             className="underline"
-            onClick={() => setForceText(true)}
+            onClick={switchToText}
             disabled={disabled}
           >
             type instead

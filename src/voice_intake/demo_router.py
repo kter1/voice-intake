@@ -372,7 +372,11 @@ class DemoRouter:
         if current_state == CallState.READBACK:
             return self._dispatch_readback(intent, session_id, existing)
 
-        # Fallback for any other state (DISPOSITION, CLOSE, etc.)
+        # Booked. Anything more ("Thank you", "Bye") ends the call politely.
+        if current_state == CallState.DISPOSITION:
+            return "closing_prompt", {}, CallState.CLOSE, None
+
+        # Fallback for any other state (CLOSE, etc.)
         return "hold_message", {}, current_state, None
 
     # ── Per-state handlers ────────────────────────────────────────────────────
@@ -459,6 +463,8 @@ class DemoRouter:
         # "Sure, it's Jordan Rivera" classifies as AFFIRMATION because of the
         # leading "sure"; accept it when a name remains once that is stripped.
         name = _extract_patient_name(transcript)
+        if _COURTESY_ONLY_RE.match(name):
+            return "patient_name_prompt", {}, CallState.IDENTITY_CAPTURE, None
         if intent in (Intent.SUBSTANTIVE, Intent.APPOINTMENT_INTENT) or (
             intent == Intent.AFFIRMATION and classify_intent(name) == Intent.SUBSTANTIVE
         ):
@@ -511,12 +517,14 @@ class DemoRouter:
         # ("Do you take walk-ins?") is answered by the reply composer and the
         # insurance question asked again.
         if is_offscript_question(transcript):
-            from .insurance import find_known_carrier
+            from .insurance import check_network_status, find_known_carrier
 
             carrier = find_known_carrier(transcript)
             if carrier is None:
                 return "insurance_prompt", {}, CallState.INSURANCE, None
-            transcript = carrier
+            # "Can I pay out of pocket instead of using Aetna?" is self-pay.
+            if check_network_status(transcript)[0] != InsuranceNetworkStatus.NOT_PROVIDED:
+                transcript = carrier
 
         # Explicit non-self-pay refusal ("I refuse to give insurance", "skip")
         if intent == Intent.REFUSAL and not _looks_like_self_pay(transcript):
@@ -785,6 +793,14 @@ _NAME_LEAD_IN_RE = re.compile(
     r"^(?:(?:hi|hello|hey|yes|yeah|yep|sure|ok|okay|um|uh)[\s,.!]+)*"
     r"(?:(?:(?:my|the)\s+(?:full\s+)?name\s+is|my\s+name's|name's|name\s+is"
     r"|it's|it\s+is|this\s+is|i'm|i\s+am|call\s+me)\b[\s,:]*)?",
+    re.IGNORECASE,
+)
+
+
+# "Yes, please" or "Sure, thank you" answers the question without giving a name.
+_COURTESY_ONLY_RE = re.compile(
+    r"^(?:(?:please|thanks|thank\s+you|of\s+course|go\s+ahead|all\s*right|great|perfect"
+    r"|hi|hello|hey|yes|yeah|yep|sure|ok|okay|um|uh|so\s+much|very\s+much)\b[\s,.!]*)+$",
     re.IGNORECASE,
 )
 

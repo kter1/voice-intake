@@ -134,6 +134,18 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             content="Just one moment, please.",
             model_facing=False,
         ),
+        # First model timeout (demo profile). Nothing retries by itself, so the
+        # caller must be asked to speak again, not told to wait.
+        "timeout_retry_prompt": Template(
+            template_id="timeout_retry_prompt",
+            allowed_states=frozenset(
+                state for state in CallState if state != CallState.CLOSE
+            ),
+            allowed_variables={},
+            interruptible=True,
+            content="Sorry, I missed that. Could you say it again, please?",
+            model_facing=False,
+        ),
         "emergency_redirect": Template(
             template_id="emergency_redirect",
             allowed_states=frozenset(

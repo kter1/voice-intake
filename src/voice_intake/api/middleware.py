@@ -6,10 +6,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from .security import verify_api_key
 
 _TWILIO_WEBHOOK = "/telephony/twilio/voice"
+# Says only that the server is up, so the launcher can wait for it.
+HEALTH_PATH = "/healthz"
 
 
 class APIKeyMiddleware(BaseHTTPMiddleware):
-    """Require X-API-Key on every HTTP route.
+    """Require X-API-Key on every HTTP route except the bare health check.
 
     The Twilio webhook is exempt only while it authenticates callers itself by
     checking Twilio's request signature. With that check mocked out, it needs
@@ -26,7 +28,7 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):  # type: ignore[no-untyped-def]
         if not self._key:
             return await call_next(request)
-        if request.method == "OPTIONS":
+        if request.method == "OPTIONS" or request.url.path == HEALTH_PATH:
             return await call_next(request)
         if self._twilio_signature_checked and request.url.path == _TWILIO_WEBHOOK:
             return await call_next(request)
