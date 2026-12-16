@@ -193,8 +193,9 @@ class TurnApiTest(unittest.TestCase):
             "transcript": "My name is Jane Doe",
         })
         turns = self.store.turns_for_session(self.session_id)
-        self.assertEqual(len(turns), 1)
-        self.assertEqual(turns[0].transcript, "My name is Jane Doe")
+        caller_turns = [t for t in turns if t.speaker.value == "caller"]
+        self.assertEqual(len(caller_turns), 1)
+        self.assertEqual(caller_turns[0].transcript, "My name is Jane Doe")
 
     def test_turn_on_nonexistent_session_returns_404(self):
         resp = self.client.post("/session/bad-id/turn", json={"transcript": "hello"})
@@ -688,5 +689,429 @@ class PolicyProfileApiTest(unittest.TestCase):
         self.assertEqual(resp.json()["current_state"], "consent_recording")
 
 
+def _demo_profile_settings() -> Settings:
+    return Settings(
+        database_url="sqlite:///:memory:",
+        mock_llm=True,
+        mock_asr=True,
+        mock_rag=True,
+        audit_hmac_secret="test-audit-secret",
+        stream_auth_secret="test-stream-secret",
+        policy_profile="demo",
+    )
+
+
+def test_demo_profile_first_timeout_holds_then_second_escalates(monkeypatch):
+    """Demo profile: first LLM timeout asks the caller to repeat and keeps the
+    session alive; a second consecutive timeout escalates to HUMAN_TAKEOVER."""
+    import voice_intake.api.routers.turns as turns_module
+
+    async def _fake_timeout(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(turns_module, "propose_next_action", _fake_timeout)
+
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app, raise_server_exceptions=True)
+    resp = client.post("/session/open", json={
+        "telephony_call_id": "call-grace", "operator_id": "op-1",
+    })
+    session_id = resp.json()["session_id"]
+    assert resp.json()["current_state"] == "opening"
+
+    resp1 = client.post(f"/session/{session_id}/turn", json={
+        "transcript": "purple elephant unmatched input",
+    })
+    assert resp1.status_code == 200
+    data1 = resp1.json()
+    assert data1["current_state"] == "opening"  # not escalated
+    assert data1.get("rejection") is None
+    assert data1["voice_action"]["template_id"] == "timeout_retry_prompt"
+
+    resp2 = client.post(f"/session/{session_id}/turn", json={
+        "transcript": "purple elephant again",
+    })
+    assert resp2.status_code == 200
+    data2 = resp2.json()
+    assert data2["current_state"] == "human_takeover"
+    assert data2["rejection"]["reason"] == "llm_timeout"
+
+
+def test_demo_profile_timeout_counter_resets_after_success(monkeypatch):
+    """A successful proposal between timeouts resets the consecutive-timeout
+    counter, so the next timeout gets the grace path again."""
+    import voice_intake.api.routers.turns as turns_module
+    from voice_intake.models import CallState, ModelProposal
+    from uuid import uuid4
+
+    behaviors = ["timeout", "success", "timeout"]
+
+    async def _fake(
+        prompt,
+        source_turn_id,
+        settings,
+        llm_client,
+        demo_router=None,
+        safety_pre_router=None,
+        proposal_id=None,
+    ):
+        behavior = behaviors.pop(0)
+        if behavior == "timeout":
+            return None
+        return ModelProposal(
+            proposal_id=proposal_id or str(uuid4()),
+            source_turn_id=source_turn_id,
+            template_id="appointment_reason_prompt",
+            variables={},
+            requested_transition=CallState.REASON_FOR_VISIT,
+            model_version="fake",
+        )
+
+    monkeypatch.setattr(turns_module, "propose_next_action", _fake)
+
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app, raise_server_exceptions=True)
+    resp = client.post("/session/open", json={
+        "telephony_call_id": "call-reset", "operator_id": "op-1",
+    })
+    session_id = resp.json()["session_id"]
+
+    resp1 = client.post(f"/session/{session_id}/turn", json={"transcript": "one"})
+    assert resp1.json()["voice_action"]["template_id"] == "timeout_retry_prompt"
+    assert resp1.json()["current_state"] == "opening"
+
+    resp2 = client.post(f"/session/{session_id}/turn", json={"transcript": "two"})
+    assert resp2.json()["current_state"] == "reason_for_visit"
+    assert resp2.json().get("rejection") is None
+
+    # Counter reset by the success above: this timeout gets grace, not takeover.
+    resp3 = client.post(f"/session/{session_id}/turn", json={"transcript": "three"})
+    assert resp3.json()["voice_action"]["template_id"] == "timeout_retry_prompt"
+    assert resp3.json()["current_state"] == "reason_for_visit"
+
+
+def test_llm_prompt_includes_conversation_history(monkeypatch):
+    """The prompt passed to the LLM must include prior caller turns, with the
+    current utterance last."""
+    import voice_intake.api.routers.turns as turns_module
+    from voice_intake.models import CallState, ModelProposal
+    from uuid import uuid4
+
+    captured = []
+    transitions = [CallState.DEMOGRAPHICS, CallState.INSURANCE]
+
+    async def _fake(
+        prompt,
+        source_turn_id,
+        settings,
+        llm_client,
+        demo_router=None,
+        safety_pre_router=None,
+        proposal_id=None,
+    ):
+        captured.append(prompt)
+        return ModelProposal(
+            proposal_id=proposal_id or str(uuid4()),
+            source_turn_id=source_turn_id,
+            template_id="collect_field_prompt",
+            variables={"field_label": "date of birth"},
+            requested_transition=transitions.pop(0),
+            model_version="fake",
+        )
+
+    monkeypatch.setattr(turns_module, "propose_next_action", _fake)
+
+    app, store = _make_test_app()
+    client = TestClient(app, raise_server_exceptions=True)
+    session_id = _open_session_with_both_consents(client)
+
+    client.post(f"/session/{session_id}/turn", json={
+        "transcript": "purple elephant first utterance",
+    })
+    client.post(f"/session/{session_id}/turn", json={
+        "transcript": "purple elephant second utterance",
+    })
+
+    assert len(captured) == 2
+    recent = captured[1]["recent_turns"]
+    transcripts = [t["transcript"] for t in recent]
+    assert len(transcripts) >= 2
+    assert any("first utterance" in t for t in transcripts)
+    assert "second utterance" in transcripts[-1]
+    # The AI's own utterance from turn 1 must be in the history too, so the
+    # model knows what it already asked.
+    ai_turns = [t for t in recent if t["speaker"] == "ai"]
+    assert ai_turns, "expected the AI's prior utterance in conversation history"
+    assert "date of birth" in ai_turns[0]["transcript"]
+
+
+def _spoken_text_proposal_factory(spoken_text):
+    from voice_intake.models import CallState, ModelProposal
+    from uuid import uuid4
+
+    async def _fake(
+        prompt,
+        source_turn_id,
+        settings,
+        llm_client,
+        demo_router=None,
+        safety_pre_router=None,
+        proposal_id=None,
+    ):
+        return ModelProposal(
+            proposal_id=proposal_id or str(uuid4()),
+            source_turn_id=source_turn_id,
+            template_id="appointment_reason_prompt",
+            variables={},
+            requested_transition=CallState.REASON_FOR_VISIT,
+            model_version="fake",
+            spoken_text=spoken_text,
+        )
+
+    return _fake
+
+
+def test_demo_profile_spoken_text_passes_guard_and_is_returned(monkeypatch):
+    """Demo profile: guard-approved spoken_text reaches the API response."""
+    import voice_intake.api.routers.turns as turns_module
+
+    monkeypatch.setattr(
+        turns_module,
+        "propose_next_action",
+        _spoken_text_proposal_factory(
+            "Happy to help with scheduling. What is the reason for the visit?"
+        ),
+    )
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app, raise_server_exceptions=True)
+    resp = client.post("/session/open", json={
+        "telephony_call_id": "call-spoken", "operator_id": "op-1",
+    })
+    session_id = resp.json()["session_id"]
+
+    data = client.post(f"/session/{session_id}/turn", json={
+        "transcript": "hi, my knee has been bothering me",
+    }).json()
+    assert data["current_state"] == "reason_for_visit"
+    assert data["voice_action"]["template_id"] == "appointment_reason_prompt"
+    assert data["voice_action"]["spoken_text"] == (
+        "Happy to help with scheduling. What is the reason for the visit?"
+    )
+
+    # Audit trail records the guard outcome and a hash - never the raw text.
+    import hashlib
+    events = store.audit_events_for_session(session_id)
+    emitted = [e for e in events if e.event_type.value == "voice_action_emitted"]
+    assert emitted, "expected a VOICE_ACTION_EMITTED event"
+    details = emitted[-1].details
+    assert details["spoken_text_guard"] == "accepted"
+    assert "spoken_text" not in details
+    assert details["spoken_text_sha256"] == hashlib.sha256(
+        b"Happy to help with scheduling. What is the reason for the visit?"
+    ).hexdigest()
+
+
+def test_demo_profile_guarded_spoken_text_falls_back_to_template(monkeypatch):
+    """Guard rejection (clinical language) drops spoken_text but keeps the
+    accepted template action."""
+    import voice_intake.api.routers.turns as turns_module
+
+    monkeypatch.setattr(
+        turns_module,
+        "propose_next_action",
+        _spoken_text_proposal_factory("That sounds like a diagnosis of arthritis."),
+    )
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app, raise_server_exceptions=True)
+    resp = client.post("/session/open", json={
+        "telephony_call_id": "call-guarded", "operator_id": "op-1",
+    })
+    session_id = resp.json()["session_id"]
+
+    data = client.post(f"/session/{session_id}/turn", json={
+        "transcript": "my knee hurts",
+    }).json()
+    assert data["current_state"] == "reason_for_visit"
+    assert data["voice_action"]["template_id"] == "appointment_reason_prompt"
+    assert data["voice_action"]["spoken_text"] is None
+
+
+def test_default_profile_never_emits_spoken_text(monkeypatch):
+    """Default profile: spoken_text is gated off entirely, even when the model
+    provides an innocuous one."""
+    import voice_intake.api.routers.turns as turns_module
+    from voice_intake.models import CallState, ModelProposal
+    from uuid import uuid4
+
+    async def _fake(
+        prompt,
+        source_turn_id,
+        settings,
+        llm_client,
+        demo_router=None,
+        safety_pre_router=None,
+        proposal_id=None,
+    ):
+        return ModelProposal(
+            proposal_id=proposal_id or str(uuid4()),
+            source_turn_id=source_turn_id,
+            template_id="collect_field_prompt",
+            variables={"field_label": "date of birth"},
+            requested_transition=CallState.DEMOGRAPHICS,
+            model_version="fake",
+            spoken_text="Sure, could you share your date of birth?",
+        )
+
+    monkeypatch.setattr(turns_module, "propose_next_action", _fake)
+    app, store = _make_test_app()
+    client = TestClient(app, raise_server_exceptions=True)
+    session_id = _open_session_with_both_consents(client)
+
+    data = client.post(f"/session/{session_id}/turn", json={
+        "transcript": "my name is on file already",
+    }).json()
+    assert data["voice_action"]["template_id"] == "collect_field_prompt"
+    assert data["voice_action"]["spoken_text"] is None
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── A supervisor takes over while a turn waits for the model ─────────────────
+
+
+def _open_demo_session(client):
+    resp = client.post("/session/open", json={"telephony_call_id": "call-race", "operator_id": "op-1"})
+    return resp.json()["session_id"]
+
+
+def _take_over(client, session_id):
+    resp = client.post(f"/session/{session_id}/supervisor/intervene", json={
+        "intervention_type": "forced_takeover", "reason_code": "test", "notes": "",
+    })
+    assert resp.json()["current_state"] == "human_takeover"
+
+
+@pytest.mark.parametrize("model_result", ["reply", "timeout"])
+def test_a_turn_in_flight_does_not_undo_a_supervisor_takeover(monkeypatch, model_result):
+    import voice_intake.api.routers.turns as turns_module
+    from voice_intake.models import CallState, ModelProposal
+
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app, raise_server_exceptions=True)
+    session_id = _open_demo_session(client)
+
+    async def _slow_model(prompt, source_turn_id, proposal_id=None, **kwargs):
+        _take_over(TestClient(app), session_id)
+        if model_result == "timeout":
+            return None
+        return ModelProposal(
+            proposal_id=proposal_id, source_turn_id=source_turn_id,
+            template_id="appointment_reason_prompt", variables={},
+            requested_transition=CallState.REASON_FOR_VISIT, model_version="fake",
+        )
+
+    monkeypatch.setattr(turns_module, "propose_next_action", _slow_model)
+    data = client.post(f"/session/{session_id}/turn", json={"transcript": "purple elephant"}).json()
+
+    assert data["voice_action"] is None
+    assert data["rejection"]["reason"] == "staff_takeover"
+    assert data["current_state"] == "human_takeover"
+    assert store.load_session(session_id).current_state == CallState.HUMAN_TAKEOVER
+
+
+@pytest.mark.parametrize(
+    "decide, model_answers, event",
+    [
+        ("handle_model_proposal", True, "voice_action_emitted"),
+        ("handle_model_timeout_grace", False, "model_timeout"),
+    ],
+)
+def test_a_dropped_turn_leaves_no_record_of_having_spoken(
+    monkeypatch, decide, model_answers, event
+):
+    """The takeover lands after the turn re-checked the session and before it
+    saved: the caller never heard this reply, so the audit must not say so."""
+    import voice_intake.api.routers.turns as turns_module
+    from voice_intake.models import CallState, ModelProposal
+    from voice_intake.orchestrator import VoiceIntakeOrchestrator
+
+    async def _model(prompt, source_turn_id, proposal_id=None, **kwargs):
+        if not model_answers:
+            return None
+        return ModelProposal(
+            proposal_id=proposal_id, source_turn_id=source_turn_id,
+            template_id="appointment_reason_prompt", variables={},
+            requested_transition=CallState.REASON_FOR_VISIT, model_version="fake",
+        )
+
+    monkeypatch.setattr(turns_module, "propose_next_action", _model)
+    original = getattr(VoiceIntakeOrchestrator, decide)
+
+    def _run(take_over):
+        app, store = _make_test_app_with_settings(_demo_profile_settings())
+        client = TestClient(app, raise_server_exceptions=True)
+        session_id = _open_demo_session(client)
+
+        def _decide(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            if take_over:
+                _take_over(TestClient(app), session_id)
+            return result
+
+        monkeypatch.setattr(VoiceIntakeOrchestrator, decide, _decide)
+        data = client.post(
+            f"/session/{session_id}/turn", json={"transcript": "purple elephant"}
+        ).json()
+        events = [e.event_type.value for e in store.audit_events_for_session(session_id)]
+        assert client.get(f"/session/{session_id}/audit/verify").json()["valid"] is True
+        return data, events
+
+    data, events = _run(take_over=False)
+    assert data["voice_action"] is not None
+    assert events.count(event) == 1  # a turn that counts is still recorded
+
+    data, events = _run(take_over=True)
+    assert data["rejection"]["reason"] == "staff_takeover"
+    assert events.count(event) == 0
+
+
+def test_save_session_with_expected_state_leaves_a_changed_session_alone():
+    from voice_intake.models import CallMode, CallState
+
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app)
+    session_id = _open_demo_session(client)
+    stale = store.load_session(session_id)
+    expected = (stale.current_state, stale.mode)
+    _take_over(client, session_id)
+
+    stale.current_state = CallState.REASON_FOR_VISIT
+    assert store.save_session(stale, expected=expected) is False
+    now = store.load_session(session_id)
+    assert (now.current_state, now.mode) == (CallState.HUMAN_TAKEOVER, CallMode.HUMAN_TAKEOVER)
+
+    expected = (now.current_state, now.mode)
+    assert store.save_session(now, expected=expected) is True
+
+
+def test_a_saved_turn_still_succeeds_when_history_cannot_be_written(monkeypatch):
+    from voice_intake.db import SQLAuditStore
+    from voice_intake.models import CallState, Speaker
+
+    app, store = _make_test_app_with_settings(_demo_profile_settings())
+    client = TestClient(app, raise_server_exceptions=True)
+    session_id = _open_demo_session(client)
+    record = SQLAuditStore.record_turn
+
+    def _fail_for_ai(self, sid, turn):
+        if turn.speaker == Speaker.AI:
+            raise RuntimeError("disk full")
+        record(self, sid, turn)
+
+    monkeypatch.setattr(SQLAuditStore, "record_turn", _fail_for_ai)
+    resp = client.post(f"/session/{session_id}/turn", json={"transcript": "I have chest pain"})
+    assert resp.status_code == 200
+    assert resp.json()["current_state"] == "emergency_exit"
+    assert store.load_session(session_id).current_state == CallState.EMERGENCY_EXIT

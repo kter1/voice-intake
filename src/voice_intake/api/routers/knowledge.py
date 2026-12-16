@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import tempfile
 from pathlib import Path
 from uuid import uuid4
@@ -15,6 +16,7 @@ from voice_intake.knowledge.ingestion import ingest_file
 from voice_intake.knowledge.orm import KnowledgeSourceORM
 from voice_intake.models import utc_now
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["knowledge"], prefix="/knowledge")
 
 ALLOWED_SUFFIXES = {".pdf", ".docx", ".txt"}
@@ -128,12 +130,21 @@ def delete_source(
         row = db.get(KnowledgeSourceORM, source_id)
         if row is None:
             raise HTTPException(status_code=404, detail=f"Source {source_id!r} not found")
-        db.delete(row)
-        db.commit()
-
-    if chroma_client is not None:
+        # Index first, record second: if the index can't be cleaned, keep the
+        # record so the source stays listed and the deletion can be retried.
+        if chroma_client is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Knowledge store not initialized; nothing was deleted.",
+            )
         try:
             collection = chroma_client.get_or_create_collection("practice_docs")
             collection.delete(where={"source_id": source_id})
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("knowledge_delete_failed source_id=%s", source_id, exc_info=True)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not remove the source from the index; nothing was deleted.",
+            ) from exc
+        db.delete(row)
+        db.commit()

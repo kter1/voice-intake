@@ -18,6 +18,10 @@ class CapabilitiesResponse(BaseModel):
     demo_router: bool
     backend_asr_configured: bool
     voice_modes: list[str]
+    # Scripted demo with a local model wording the replies (NATURAL_REPLIES).
+    natural_replies: bool = False
+    # Neural voice installed on the backend (see GET /tts/voices).
+    neural_voice: bool = False
 
 
 @router.get("/capabilities", response_model=CapabilitiesResponse)
@@ -43,4 +47,6 @@ async def get_capabilities(request: Request) -> CapabilitiesResponse:
         demo_router=demo_router_flag,
         backend_asr_configured=backend_asr_configured,
         voice_modes=voice_modes,
+        natural_replies=demo_router_flag and bool(getattr(settings, "natural_replies", False)),
+        neural_voice=getattr(request.app.state, "tts", None) is not None,
     )

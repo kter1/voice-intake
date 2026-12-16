@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -28,6 +29,7 @@ from .policy import (
     resolve_consent_capture,
     resolve_entry_state,
 )
+from .speech_guard import guard_spoken_text
 from .validator import ProposalValidator, ValidationOutcome
 
 
@@ -167,12 +169,20 @@ class VoiceIntakeOrchestrator:
         state_key = (session.session_id, session.current_state.value)
         self._reject_counts.pop(state_key, None)
         session.current_state = proposal.requested_transition
+        # Natural-language phrasing is spoken only in the demo profile and only
+        # when it passes the deterministic speech guard; otherwise the approved
+        # template content is rendered exactly as before.
+        spoken_text: str | None = None
+        spoken_guard = "disabled"
+        if self.policy_profile.policy_profile_id == "demo":
+            spoken_text, spoken_guard = guard_spoken_text(proposal.spoken_text)
         action = VoiceAction(
             action_type="speak_template",
             template_id=proposal.template_id,
             allowed_variables=proposal.variables,
             interruptible=bool(outcome.template and outcome.template.interruptible),
             timeout_ms=3000,
+            spoken_text=spoken_text,
         )
         self.audit_store.record_audit_event(
             AuditEvent(
@@ -191,6 +201,17 @@ class VoiceIntakeOrchestrator:
                 model_version=proposal.model_version,
                 service_path="model->validator->policy->tts",
                 before_after_hash=f"accepted->{proposal.requested_transition.value}",
+                # The spoken text itself is never persisted - only its hash, so
+                # what was spoken can be verified against the chain without
+                # storing free-form model output alongside PHI-bearing turns.
+                details={
+                    "spoken_text_guard": spoken_guard,
+                    "spoken_text_sha256": (
+                        hashlib.sha256(spoken_text.encode()).hexdigest()
+                        if spoken_text
+                        else ""
+                    ),
+                },
             )
         )
         return outcome, action
@@ -234,6 +255,39 @@ class VoiceIntakeOrchestrator:
             session.current_state = CallState.HUMAN_TAKEOVER
             session.mode = CallMode.HUMAN_TAKEOVER
         return None
+
+    def handle_model_timeout_grace(self, session: CallSession) -> VoiceAction:
+        """Record a model timeout without escalating.
+
+        Asks the caller to repeat, so their next utterance retries the LLM.
+        State and mode are unchanged; escalation on repeated timeouts stays
+        with handle_model_timeout.
+        """
+        self.audit_store.record_audit_event(
+            AuditEvent(
+                event_id=_new_id(),
+                session_id=session.session_id,
+                actor=AuditActor.SYSTEM,
+                event_type=AuditEventType.MODEL_TIMEOUT,
+                proposal_id=None,
+                validator_result_id=None,
+                affected_fields=[],
+                identity_state=IdentityState.UNVERIFIED,
+                policy_decision_id=None,
+                template_id="timeout_retry_prompt",
+                model_version=None,
+                service_path="orchestrator->tts",
+                before_after_hash="model_timeout_grace",
+                details={"grace": True},
+            )
+        )
+        return VoiceAction(
+            action_type="speak_template",
+            template_id="timeout_retry_prompt",
+            allowed_variables={},
+            interruptible=True,
+            timeout_ms=3000,
+        )
 
     def handle_model_timeout(self, session: CallSession, buffered_audio_ref: str | None) -> None:
         session.current_state = CallState.HUMAN_TAKEOVER

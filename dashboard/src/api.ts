@@ -12,6 +12,9 @@ export interface TurnResponse {
     allowed_variables: Record<string, string>;
     interruptible: boolean;
     timeout_ms: number;
+    // Guard-approved natural phrasing (demo profile). Preferred over the
+    // template content when present.
+    spoken_text?: string | null;
   } | null;
   rejection: { reason: string } | null;
 }
@@ -101,6 +104,8 @@ export interface Capabilities {
   demo_router: boolean;
   backend_asr_configured: boolean;
   voice_modes: ("browser_speech" | "text" | "backend_asr")[];
+  natural_replies?: boolean;
+  neural_voice?: boolean;
 }
 
 export interface AppointmentRequest {
@@ -154,4 +159,41 @@ export const supervisorIntervene = async (
     throw new Error(err.detail ?? `HTTP ${r.status}`);
   }
   return r.json();
+};
+
+/** Neural voices served by the backend (empty when not installed). */
+export interface ServerVoices {
+  engine: string | null;
+  default: string | null;
+  voices: { id: string; label: string }[];
+}
+
+export const getServerVoices = async (): Promise<ServerVoices> => {
+  const r = await fetch(`${BASE}/tts/voices`, { headers: authHeaders });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+};
+
+export class SpeechServiceError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+/** One spoken clip (WAV) for `text` in the given neural voice. */
+export const synthesizeSpeech = async (
+  text: string,
+  voice: string,
+  signal?: AbortSignal,
+): Promise<Blob> => {
+  const r = await fetch(`${BASE}/tts`, {
+    method: "POST",
+    headers: { ...authHeaders, "Content-Type": "application/json" },
+    body: JSON.stringify({ text, voice }),
+    signal,
+  });
+  if (!r.ok) throw new SpeechServiceError(r.status);
+  return r.blob();
 };

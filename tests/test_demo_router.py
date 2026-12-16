@@ -146,12 +146,28 @@ def test_looks_like_question_interrogative_starters():
     assert _looks_like_question("Do you take walk-ins?")
     assert _looks_like_question("What about Medicare?")
     assert _looks_like_question("How does this work?")
+    assert _looks_like_question("What medication should I use?")
+    assert _looks_like_question("Which doctor do you recommend")
 
 
 def test_looks_like_question_does_not_fire_on_trailing_question_mark():
     """GUARDRAIL: bare '?' on a one-word answer must NOT be off-script."""
     assert not _looks_like_question("Aetna?")
     assert not _looks_like_question("Foot pain?")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Will Smith",
+        "Can't sleep because of my back",
+        "When I walk my knee hurts",
+        "Jordan Rivera",
+        "What hurts is my knee",
+    ],
+)
+def test_answers_that_start_like_questions_are_not_questions(text):
+    assert not _looks_like_question(text)
 
 
 # ── DemoRouter.propose: per-state dispatch ───────────────────────────────────
@@ -206,6 +222,106 @@ def test_propose_at_opening_why_passes_validator(demo_router_with_store, session
     )
     result = validator.validate(session, proposal)
     assert result.validator_result.accepted is True
+
+
+def _validate_at(state: CallState, proposal, session_id: str):
+    from voice_intake.models import CallSession, CallMode, StirShakenAttestation
+
+    validator = ProposalValidator(DEFAULT_TEMPLATE_BUNDLE, PolicyEngine(demo_policy_profile()))
+    session = CallSession(
+        session_id=session_id,
+        telephony_call_id="call-1",
+        operator_id="op-1",
+        current_state=state,
+        mode=CallMode.AI_LED,
+        policy_profile_id="demo",
+        stir_shaken_attestation=StirShakenAttestation.UNKNOWN,
+    )
+    return validator.validate(session, proposal)
+
+
+@pytest.mark.parametrize(
+    ("opening", "reason"),
+    [
+        ("Hi, I'd like to book an appointment for knee pain", "knee pain"),
+        ("I need to see a doctor about my back.", "my back"),
+        ("Yes, can I come in because of a rash, please?", "a rash"),
+        # Opening with what's wrong, no booking words needed
+        ("Hi, I hurt my knee playing soccer and need to see someone", "I hurt my knee playing soccer"),
+        ("My back has been killing me for a week", "My back has been killing me for a week"),
+        ("I'm calling because my son has a fever", "my son has a fever"),
+        ("Yeah, I've had a rash for a week, can I come in?", "I've had a rash for a week"),
+        ("I'd like to book a check-up", "a check-up"),
+    ],
+)
+def test_propose_at_opening_with_stated_reason_skips_to_name(
+    demo_router_with_store, session_id, opening, reason
+):
+    # The caller already said why; asking "What brings you in?" again is the
+    # kind of repetition that makes the demo feel scripted.
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.OPENING, opening, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "patient_name_prompt"
+    assert proposal.requested_transition == CallState.IDENTITY_CAPTURE
+    assert demo_router_with_store._pending["pid-1"].reason_for_visit == reason
+    assert _validate_at(CallState.OPENING, proposal, session_id).validator_result.accepted is True
+
+
+@pytest.mark.parametrize(
+    "opening",
+    [
+        "I need an appointment",
+        "I need an appointment for tomorrow",
+        "I need an appointment for my son",
+        "Hello",
+        "Hi, I'm Jordan",
+        "I'm calling back",
+        "Are you open Saturday?",
+    ],
+)
+def test_propose_at_opening_without_reason_asks_for_it(demo_router_with_store, session_id, opening):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.OPENING, opening, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "appointment_reason_prompt"
+    assert proposal.requested_transition == CallState.REASON_FOR_VISIT
+    assert "pid-1" not in demo_router_with_store._pending
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ("Yes, my knee hurts", "my knee hurts"),
+        ("Sure, I need a visit for a rash", "a rash"),
+        ("Foot pain.", "Foot pain"),
+    ],
+)
+def test_propose_at_reason_accepts_answer_after_filler(
+    demo_router_with_store, session_id, answer, reason
+):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.REASON_FOR_VISIT, answer, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "patient_name_prompt"
+    assert demo_router_with_store._pending["pid-1"].reason_for_visit == reason
+
+
+@pytest.mark.parametrize("answer", ["yes", "okay, sounds good", "Sure, I need an appointment"])
+def test_propose_at_reason_bare_affirmation_re_asks(demo_router_with_store, session_id, answer):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.REASON_FOR_VISIT, answer, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "appointment_reason_prompt"
+    assert "pid-1" not in demo_router_with_store._pending
 
 
 def test_propose_at_reason_substantive_returns_name_prompt_with_patch(
@@ -327,6 +443,53 @@ def test_propose_at_demographics_valid_dob_advances(
     assert demo_router_with_store._pending["pid-1"].date_of_birth == "1985-08-07"
 
 
+@pytest.mark.parametrize("spoken", ["March 4, 1985", "March 4th 1985", "it's 3/4/1985"])
+def test_propose_at_demographics_spoken_dob_advances(
+    demo_router_with_store, session_id, spoken
+):
+    # Regression: the demo asks for "month, day, year" and speech recognition
+    # writes month names; that used to loop on dob_clarification forever.
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.DEMOGRAPHICS, spoken, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "insurance_prompt"
+    assert proposal.requested_transition == CallState.INSURANCE
+    assert demo_router_with_store._pending["pid-1"].date_of_birth == "1985-03-04"
+
+
+@pytest.mark.parametrize(
+    "spoken",
+    [
+        "My name is Jordan Rivera",
+        "Sure, it's Jordan Rivera.",
+        "Yes, my name is Jordan Rivera",
+        "Okay, Jordan Rivera",
+        "Jordan Rivera",
+    ],
+)
+def test_propose_at_identity_strips_name_lead_in(demo_router_with_store, session_id, spoken):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.IDENTITY_CAPTURE, spoken, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "dob_prompt"
+    assert demo_router_with_store._pending["pid-1"].patient_name == "Jordan Rivera"
+
+
+@pytest.mark.parametrize("bare", ["yes", "Sure", "okay"])
+def test_propose_at_identity_bare_affirmation_re_asks(demo_router_with_store, session_id, bare):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.IDENTITY_CAPTURE, bare, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "patient_name_prompt"
+    assert "pid-1" not in demo_router_with_store._pending
+
+
 def test_propose_at_insurance_aetna_returns_in_network(
     demo_router_with_store, session_id
 ):
@@ -392,14 +555,18 @@ def test_propose_at_insurance_why_still_explains_field(
 def test_propose_off_script_question_at_insurance_routes_to_handoff(
     demo_router_with_store, session_id
 ):
-    """THREE-WAY DISTINCTION (2 of 3) - off-script question hands off."""
+    """THREE-WAY DISTINCTION (2 of 3) - off-script question re-asks insurance.
+
+    The reply composer answers or defers the question; the router only keeps
+    the caller at the insurance step without storing the question."""
     proposal = demo_router_with_store.propose(
         _prompt(CallState.INSURANCE, "Do you take walk-ins?", session_id),
         source_turn_id="turn-1",
         proposal_id="pid-1",
     )
-    assert proposal.template_id == "human_handoff"
-    assert proposal.requested_transition == CallState.HUMAN_TAKEOVER
+    assert proposal.template_id == "insurance_prompt"
+    assert proposal.requested_transition == CallState.INSURANCE
+    assert "pid-1" not in demo_router_with_store._pending
 
 
 def test_propose_at_insurance_aetna_with_trailing_question_mark(
@@ -427,7 +594,7 @@ def test_propose_at_insurance_deductible_phrase_still_checks_insurance(
     assert proposal.requested_transition == CallState.READBACK
 
 
-def test_propose_at_insurance_what_about_question_routes_to_handoff(
+def test_propose_at_insurance_what_about_question_re_asks(
     demo_router_with_store, session_id
 ):
     proposal = demo_router_with_store.propose(
@@ -435,7 +602,76 @@ def test_propose_at_insurance_what_about_question_routes_to_handoff(
         source_turn_id="turn-1",
         proposal_id="pid-1",
     )
-    assert proposal.template_id == "human_handoff"
+    assert proposal.template_id == "insurance_prompt"
+    assert proposal.requested_transition == CallState.INSURANCE
+
+
+def test_propose_at_insurance_question_naming_known_plan_is_an_answer(
+    demo_router_with_store, session_id
+):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.INSURANCE, "Do you take Aetna?", session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "insurance_in_network"
+    assert proposal.variables == {"insurance_name": "Aetna"}
+    assert proposal.requested_transition == CallState.READBACK
+
+
+@pytest.mark.parametrize(
+    "state, question, template_id",
+    [
+        (CallState.REASON_FOR_VISIT, "Are you open on Saturdays?", "appointment_reason_prompt"),
+        (CallState.IDENTITY_CAPTURE, "What's your cancellation policy?", "patient_name_prompt"),
+        (CallState.DEMOGRAPHICS, "How long is the appointment?", "dob_prompt"),
+    ],
+)
+def test_off_script_question_is_not_stored_and_step_is_asked_again(
+    demo_router_with_store, session_id, state, question, template_id
+):
+    proposal = demo_router_with_store.propose(
+        _prompt(state, question, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == template_id
+    assert proposal.requested_transition == state
+    assert "pid-1" not in demo_router_with_store._pending
+    _validate_at(state, proposal, session_id)
+
+
+@pytest.mark.parametrize(
+    "transcript, reason",
+    [
+        ("Can you help me with my migraines?", "my migraines"),
+        ("Do you treat back pain", "back pain"),
+        ("Do you see patients for acne?", "acne"),
+        ("Can you diagnose my knee pain?", "my knee pain"),
+    ],
+)
+def test_question_that_states_a_reason_records_it(
+    demo_router_with_store, session_id, transcript, reason
+):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.REASON_FOR_VISIT, transcript, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "patient_name_prompt"
+    assert demo_router_with_store._pending["pid-1"].reason_for_visit == reason
+
+
+@pytest.mark.parametrize("name", ["Will Smith", "Jordan Rivera", "Sure, it's Dana Lee"])
+def test_names_that_start_like_questions_are_still_names(
+    demo_router_with_store, session_id, name
+):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.IDENTITY_CAPTURE, name, session_id),
+        source_turn_id="turn-1",
+        proposal_id="pid-1",
+    )
+    assert proposal.template_id == "dob_prompt"
 
 
 # ── READBACK ─────────────────────────────────────────────────────────────────
@@ -747,3 +983,48 @@ def test_propose_through_validator_no_rejection_on_happy_path(
             f"Rejected at {state.value}: template={proposal.template_id}, "
             f"transition={proposal.requested_transition.value}"
         )
+
+
+# ── Review fixes: polite non-answers, self-pay questions, after booking ──────
+
+
+@pytest.mark.parametrize("said", ["Yes, please", "Sure, thank you", "Okay thanks", "Thank you so much"])
+def test_polite_words_are_not_a_name(demo_router_with_store, session_id, said):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.IDENTITY_CAPTURE, said, session_id), "turn-1"
+    )
+    assert proposal.template_id == "patient_name_prompt"
+    assert proposal.requested_transition == CallState.IDENTITY_CAPTURE
+    assert demo_router_with_store._pending == {}
+
+
+@pytest.mark.parametrize("said, name", [("Sure, it's Jordan Rivera", "Jordan Rivera"), ("Grace Great", "Grace Great")])
+def test_a_name_after_polite_words_is_kept(demo_router_with_store, session_id, said, name):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.IDENTITY_CAPTURE, said, session_id), "turn-1"
+    )
+    assert demo_router_with_store._pending[proposal.proposal_id].patient_name == name
+
+
+@pytest.mark.parametrize(
+    "said, status",
+    [
+        ("Can I pay out of pocket instead of using Aetna?", InsuranceNetworkStatus.NOT_PROVIDED),
+        ("Do you take Aetna?", InsuranceNetworkStatus.IN_NETWORK),
+    ],
+)
+def test_self_pay_question_naming_a_plan_stays_self_pay(demo_router_with_store, session_id, said, status):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.INSURANCE, said, session_id), "turn-1"
+    )
+    assert demo_router_with_store._pending[proposal.proposal_id].insurance_network_status == status
+
+
+def test_thank_you_after_booking_closes_the_call(demo_router_with_store, session_id):
+    proposal = demo_router_with_store.propose(
+        _prompt(CallState.DISPOSITION, "Thank you", session_id), "turn-1"
+    )
+    assert proposal.template_id == "closing_prompt"
+    assert proposal.requested_transition == CallState.CLOSE
+    template = DEFAULT_TEMPLATE_BUNDLE.template_for("closing_prompt")
+    assert CallState.DISPOSITION in template.allowed_states

@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel
 
-from voice_intake.api.deps import get_orchestrator, get_store, load_session_or_404
+from voice_intake.api.deps import (
+    get_orchestrator,
+    get_reply_composer,
+    get_store,
+    load_session_or_404,
+)
 from voice_intake.api.schemas.session import (
     SessionListResponse,
     SessionOpenRequest,
@@ -37,9 +42,15 @@ class AppointmentRequestSchema(BaseModel):
 @router.post("/session/open", status_code=status.HTTP_201_CREATED, response_model=SessionSummary)
 def open_session(
     body: SessionOpenRequest,
+    background_tasks: BackgroundTasks,
     store: SQLAuditStore = Depends(get_store),
     orchestrator: VoiceIntakeOrchestrator = Depends(get_orchestrator),
+    reply_composer=Depends(get_reply_composer),
 ) -> SessionSummary:
+    if reply_composer is not None:
+        # Reload the local reply model if Ollama unloaded it while idle; runs
+        # after the response, while the greeting is being spoken.
+        background_tasks.add_task(reply_composer.warm_up)
     try:
         attestation = StirShakenAttestation(body.stir_shaken_attestation)
     except ValueError:
