@@ -20,6 +20,7 @@
     "human_takeover"
   ],
   "demographics": [
+    "demographics",
     "emergency_exit",
     "human_takeover",
     "insurance",
@@ -44,12 +45,15 @@
     "demographics",
     "emergency_exit",
     "human_takeover",
+    "identity_capture",
     "manual_mode"
   ],
   "insurance": [
     "emergency_exit",
     "human_takeover",
+    "insurance",
     "manual_mode",
+    "readback",
     "reason_for_visit"
   ],
   "manual_mode": [
@@ -67,18 +71,24 @@
     "consent_ai_assistance",
     "consent_recording",
     "emergency_exit",
-    "human_takeover"
+    "human_takeover",
+    "identity_capture",
+    "opening",
+    "reason_for_visit"
   ],
   "readback": [
     "disposition",
     "emergency_exit",
     "human_takeover",
-    "manual_mode"
+    "manual_mode",
+    "readback"
   ],
   "reason_for_visit": [
     "emergency_exit",
     "human_takeover",
+    "identity_capture",
     "manual_mode",
-    "readback"
+    "readback",
+    "reason_for_visit"
   ]
 }

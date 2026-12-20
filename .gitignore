@@ -35,3 +35,9 @@ dashboard/.vite/
 
 # Pytest cache
 .pytest_cache/
+
+# Local model files (make install-voice)
+models/
+
+# Logs from the make run targets (scripts/run-stack.sh)
+.run/

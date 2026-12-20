@@ -15,66 +15,76 @@ import { getAppointment, getCapabilities, openSession, submitTurn } from "../api
 import type { AppointmentRequest, Capabilities, SessionSummary, TurnResponse } from "../api";
 import { StateIndicator } from "../components/StateIndicator";
 import { VoiceInputPanel } from "../components/VoiceInputPanel";
+import type { TranscriptSource } from "../components/VoiceInputPanel";
+import { speak, speechRecognitionSupported, stopSpeaking, useVoices } from "../speech";
 
 // Frontend template content - must match DEFAULT_TEMPLATE_BUNDLE in templates.py.
 // All backend-approved templates that may be emitted in demo or demo-local mode
 // must appear here; missing entries render as [template_id] in the UI.
 export const TEMPLATE_CONTENT: Record<string, string> = {
   // Core / consent / state-machine templates
-  opening_disclosure: "You're speaking with an AI assistant. How can I help?",
+  opening_disclosure:
+    "Hi there! You're speaking with an AI assistant. I can help you book an appointment. " +
+    "What can I do for you today?",
   demo_capabilities_prompt:
-    "I can help with a demo appointment intake, collect scheduling details, answer configured practice-policy questions when available, and route emergencies or staff handoff when needed. To start scheduling, tell me the reason for the visit.",
+    "I can help you book an appointment, answer some questions about the practice's " +
+    "policies, and connect you with staff, or with emergency help if you need it. To get " +
+    "started, what brings you in today?",
   recording_consent_prompt: "Do you consent to call recording where required by law?",
   ai_assistance_consent_prompt:
     "Do you consent to speaking with an AI assistant supervised by staff?",
-  collect_field_prompt: "Please tell me your {{field_label}}.",
-  readback_confirmation:
-    "I have {{field_label}} ending in {{masked_value}}. Is that correct?",
-  identity_threshold_denial: "I cannot continue until a staff member joins the call.",
-  hold_message: "Please hold one moment.",
+  collect_field_prompt: "Could you tell me your {{field_label}}?",
+  readback_confirmation: "I have your {{field_label}} ending in {{masked_value}}. Is that right?",
+  identity_threshold_denial: "I'm sorry, I can't continue until a staff member joins the call.",
+  hold_message: "Just one moment, please.",
+  timeout_retry_prompt: "Sorry, I missed that. Could you say it again, please?",
   emergency_redirect:
     "This sounds like an emergency. Please dial 911 now or seek emergency care " +
     "immediately. I'll stop the intake and alert staff.",
   closing_prompt: "Thank you. Your intake has been recorded for staff follow-up.",
 
   // Demo scheduling-flow templates
-  appointment_reason_prompt: "What is the reason for the visit?",
-  patient_name_prompt: "What is your full name?",
-  dob_prompt: "What is your date of birth?",
+  appointment_reason_prompt: "What brings you in today?",
+  patient_name_prompt: "Okay. Could I get your full name, please?",
+  dob_prompt: "Thank you. And what's your date of birth?",
   dob_clarification:
-    "I didn't catch the date of birth. Please say it like month, day, year.",
-  insurance_prompt: "What insurance should we use for this appointment?",
+    "Sorry, I didn't quite catch that. Could you tell me your date of birth, like March " +
+    "4th, 1985?",
+  insurance_prompt: "Great. Which insurance will you be using for this visit?",
   insurance_in_network:
-    "I'm showing {{insurance_name}} as in network. I can schedule the appointment. Is that okay?",
+    "Good news, {{insurance_name}} is in network. Would you like me to go ahead and book " +
+    "the appointment?",
   insurance_out_of_network:
-    "I'm showing {{insurance_name}} as out of network for this demo. " +
-    "You may have higher out-of-pocket costs. Do you still want to continue?",
+    "It looks like {{insurance_name}} is out of network for this demo, so your " +
+    "out-of-pocket costs may be higher. Would you still like to continue?",
   insurance_unknown:
-    "I can't verify {{insurance_name}} in this demo. " +
-    "I can still schedule the request for staff review. Is that okay?",
+    "I'm not able to verify {{insurance_name}} in this demo, but I can still send your " +
+    "request to our staff to review. Would that be okay?",
   insurance_not_provided:
-    "I can continue without insurance, but staff may need to review the request. Is that okay?",
+    "No problem. I can continue without insurance, though our staff may need to review " +
+    "the request. Is that all right?",
   appointment_scheduled:
-    "Your appointment has been scheduled. " +
-    "A staff member can review the intake summary if needed.",
+    "You're all set. Your appointment is booked, and a staff member can review the " +
+    "details if anything needs a follow-up. Thanks for calling!",
   appointment_request_created:
-    "Your appointment request has been created for staff review. " +
-    "A staff member can review the intake summary if needed.",
-  human_handoff: "Of course. I'll alert staff to continue from here.",
+    "All done. I've sent your appointment request to our staff for review, and they'll " +
+    "follow up if anything else is needed. Thanks for calling!",
+  human_handoff: "Of course. I'll get a staff member to help you from here.",
   cannot_schedule_without_identity:
-    "I can't schedule without that information, but I can alert staff to continue.",
+    "I understand. I can't book the appointment without that information, but I can have " +
+    "a staff member help you from here.",
   field_explanation_for_reason:
-    "Staff use this to understand what type of appointment you need. " +
-    "What is the reason for the visit?",
+    "It helps our staff understand what kind of appointment you need. So, what brings you" +
+    " in today?",
   field_explanation_for_name:
-    "Staff use this to match the correct patient record and prepare the appointment request. " +
-    "What is your full name?",
+    "It helps our staff find the right patient record and prepare your appointment " +
+    "request. Could I get your full name, please?",
   field_explanation_for_dob:
-    "Staff use this to match the correct patient record and avoid mixing up patients with similar names. " +
-    "What is your date of birth?",
+    "It helps our staff match the right patient record, so people with similar names " +
+    "don't get mixed up. What's your date of birth?",
   field_explanation_for_insurance:
-    "Staff use this to check the demo network status and prepare the appointment request. " +
-    "What insurance should we use for this appointment?",
+    "It helps our staff check network status for this demo and prepare your appointment " +
+    "request. Which insurance will you be using?",
 };
 
 function renderTemplate(templateId: string, variables: Record<string, string>): string {
@@ -93,6 +103,9 @@ interface Message {
 }
 
 const STATE_FINAL = new Set(["close", "consent_declined", "human_takeover", "emergency_exit"]);
+// Once booked, the assistant has said goodbye: don't open the microphone again.
+// Typing still works, and any reply closes the call.
+const HANDS_FREE_OVER = new Set([...STATE_FINAL, "disposition"]);
 
 // ── Appointment panel ─────────────────────────────────────────────────────────
 
@@ -191,6 +204,20 @@ export function DemoPage() {
   const [error, setError] = useState<string | null>(null);
   const [appointment, setAppointment] = useState<AppointmentRequest | null>(null);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  const [voiceOn, setVoiceOn] = useState(true);
+  // Replies arrive seconds after they were asked for, so they check the current
+  // choice (and that the page is still open), not the one from back then.
+  const voiceOnRef = useRef(true);
+  const pageOpenRef = useRef(true);
+  // Gives the turn back to the caller once the reply being spoken is over.
+  const handBackRef = useRef<(() => void) | null>(null);
+  const { voices, selectedId, selectVoice } = useVoices();
+  // Hands-free turn-taking: once the caller talks to the assistant, the mic
+  // reopens by itself after each spoken reply, like a phone call.
+  const [listenRequest, setListenRequest] = useState(0);
+  const [callNumber, setCallNumber] = useState(0);
+  const lastInputRef = useRef<TranscriptSource | null>(null);
+  const [callStarted, setCallStarted] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const hasStarted = useRef(false);
   const sessionRequestId = useRef(0);
@@ -198,6 +225,14 @@ export function DemoPage() {
   // Fetch capabilities once on mount (for forward-compat info display)
   useEffect(() => {
     getCapabilities().then(setCapabilities).catch(() => {/* non-critical */});
+  }, []);
+
+  useEffect(() => {
+    pageOpenRef.current = true;
+    return () => {
+      pageOpenRef.current = false;
+      interruptSpeech();
+    };
   }, []);
 
   useEffect(() => {
@@ -210,7 +245,51 @@ export function DemoPage() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  // Speak an assistant reply, then hand the turn back to the caller.
+  function replyAloud(text: string, state: string) {
+    if (!pageOpenRef.current) return;
+    const handBack = () => {
+      handBackRef.current = null;
+      if (lastInputRef.current === "voice" && !HANDS_FREE_OVER.has(state)) {
+        setListenRequest((n) => n + 1);
+      }
+    };
+    handBackRef.current = handBack;
+    if (voiceOnRef.current) speak(text, handBack);
+    else handBack();
+  }
+
+  // The caller talked over the reply, reset, or left: nothing to hand back.
+  function interruptSpeech() {
+    handBackRef.current = null;
+    stopSpeaking();
+  }
+
+  // Muting or changing the voice mid-reply cuts the reply short, but it is
+  // still the caller's turn next.
+  function toggleVoice() {
+    const turnOn = !voiceOnRef.current;
+    voiceOnRef.current = turnOn;
+    setVoiceOn(turnOn);
+    if (turnOn) return;
+    stopSpeaking();
+    handBackRef.current?.();
+  }
+
+  function changeVoice(id: string) {
+    selectVoice(id);
+    speak("Hi, this is how I'll sound.", () => handBackRef.current?.());
+  }
+
   async function startSession() {
+    interruptSpeech();
+    // A new call starts with the microphone closed, even if it was open when
+    // the last one ended: a fresh panel drops what the old one was hearing.
+    // "Start the call" comes back to go hands-free again.
+    lastInputRef.current = null;
+    setCallStarted(false);
+    setListenRequest(0);
+    setCallNumber((n) => n + 1);
     const requestId = ++sessionRequestId.current;
     setLoading(true);
     setError(null);
@@ -222,11 +301,13 @@ export function DemoPage() {
       if (requestId !== sessionRequestId.current) return;
       setSession(s);
       // Show the opening AI message
-      addMessage({
-        role: "ai",
-        text: renderTemplate("opening_disclosure", {}),
-        state: s.current_state,
-      });
+      const greeting = renderTemplate("opening_disclosure", {});
+      addMessage({ role: "ai", text: greeting, state: s.current_state });
+      // Browsers only allow speech after the user has interacted with the
+      // page, so the greeting is spoken on Reset but not on first load.
+      if (navigator.userActivation?.hasBeenActive) {
+        replyAloud(greeting, s.current_state);
+      }
     } catch (e) {
       if (requestId !== sessionRequestId.current) return;
       setError(e instanceof Error ? e.message : "Failed to open session");
@@ -250,8 +331,9 @@ export function DemoPage() {
     }
   }
 
-  async function handleTranscript(transcript: string) {
+  async function handleTranscript(transcript: string, source: TranscriptSource) {
     if (!session) return;
+    lastInputRef.current = source;
     setLoading(true);
     setError(null);
 
@@ -264,14 +346,19 @@ export function DemoPage() {
       setSession((prev) => prev ? { ...prev, current_state: result.current_state } : prev);
 
       if (result.voice_action) {
-        const aiText = renderTemplate(
-          result.voice_action.template_id,
-          result.voice_action.allowed_variables,
-        );
+        // Guard-approved natural phrasing wins; template content is the fallback.
+        const aiText = result.voice_action.spoken_text ||
+          renderTemplate(
+            result.voice_action.template_id,
+            result.voice_action.allowed_variables,
+          );
         addMessage({ role: "ai", text: aiText, state: result.current_state });
+        replyAloud(aiText, result.current_state);
       } else if (result.rejection) {
         // Provide humane rejection message instead of raw technical copy
         const rejectionMessages: Record<string, string> = {
+          staff_takeover: "A staff member has joined and will help you from here.",
+          session_changed: "Sorry, I was still on your last answer. Please say that again.",
           llm_timeout: "I'm having trouble responding quickly. Please try again or ask to speak with staff.",
           disallowed_transition: "That request can't be processed right now. Please try something else.",
           invalid_template_id: "I didn't understand that properly. Please try again.",
@@ -285,6 +372,7 @@ export function DemoPage() {
           text: rejectionText,
           state: result.current_state,
         });
+        replyAloud(rejectionText, result.current_state);
       }
 
       // Refresh appointment panel after every turn
@@ -297,6 +385,19 @@ export function DemoPage() {
   }
 
   const isFinal = session ? STATE_FINAL.has(session.current_state) : false;
+  // Before the caller's first turn, offer a one-tap start: browsers only allow
+  // speech after a click, so this is what lets the greeting be heard and the
+  // whole call run hands-free from there.
+  const showStartCall =
+    !callStarted && !!session && !isFinal && messages.length > 0 &&
+    !messages.some((m) => m.role === "caller");
+
+  function startCall() {
+    if (!session) return;
+    setCallStarted(true);
+    if (speechRecognitionSupported()) lastInputRef.current = "voice";
+    replyAloud(renderTemplate("opening_disclosure", {}), session.current_state);
+  }
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col">
@@ -308,13 +409,60 @@ export function DemoPage() {
           </Link>
           <h1 className="text-lg font-semibold text-gray-800">Voice Intake Demo</h1>
         </div>
-        <button
-          onClick={startSession}
-          disabled={loading}
-          className="text-sm text-gray-500 hover:text-gray-700 border rounded px-3 py-1 disabled:opacity-40"
-        >
-          Reset
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={toggleVoice}
+            className="text-sm text-gray-500 hover:text-gray-700 border rounded px-3 py-1"
+            title="Toggle spoken responses"
+          >
+            {voiceOn ? "🔊 Voice on" : "🔇 Voice off"}
+          </button>
+          {voiceOn && voices.length > 1 && (
+            <select
+              aria-label="Assistant voice"
+              value={selectedId ?? ""}
+              onChange={(e) => changeVoice(e.target.value)}
+              className="text-sm text-gray-600 border rounded px-2 py-1 max-w-48"
+              title="Assistant voice"
+            >
+              {voices.some((v) => v.natural) ? (
+                <>
+                  <optgroup label="Natural voices (this computer)">
+                    {voices
+                      .filter((v) => v.natural)
+                      .map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                  </optgroup>
+                  <optgroup label="Browser voices">
+                    {voices
+                      .filter((v) => !v.natural)
+                      .map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                  </optgroup>
+                </>
+              ) : (
+                voices.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))
+              )}
+            </select>
+          )}
+          <button
+            onClick={startSession}
+            disabled={loading}
+            className="text-sm text-gray-500 hover:text-gray-700 border rounded px-3 py-1 disabled:opacity-40"
+          >
+            Reset
+          </button>
+        </div>
       </div>
 
       <div className="flex flex-1 max-w-4xl mx-auto w-full gap-4 p-4">
@@ -351,6 +499,22 @@ export function DemoPage() {
               </div>
             ))}
 
+            {showStartCall && (
+              <div className="flex flex-col items-center gap-1 pt-4">
+                <button
+                  onClick={startCall}
+                  className="px-5 py-2.5 rounded-full bg-green-600 text-white text-sm font-medium shadow hover:bg-green-700 active:scale-95"
+                >
+                  📞 Start the call
+                </button>
+                <p className="text-xs text-gray-400">
+                  {speechRecognitionSupported()
+                    ? "The assistant greets you, then listens. Just talk; pause when you're done."
+                    : "The assistant greets you out loud. Type your replies below."}
+                </p>
+              </div>
+            )}
+
             {loading && (
               <div className="flex justify-start">
                 <div className="bg-white border rounded-2xl rounded-bl-sm px-4 py-2.5 text-sm text-gray-400 shadow-sm">
@@ -370,8 +534,11 @@ export function DemoPage() {
           {!isFinal ? (
             <div className="border-t bg-white rounded-xl p-3 shadow-sm">
               <VoiceInputPanel
+                key={callNumber}
                 onTranscript={handleTranscript}
                 disabled={loading || !session}
+                listenRequest={listenRequest}
+                onListenStart={interruptSpeech}
               />
             </div>
           ) : (
@@ -390,8 +557,8 @@ export function DemoPage() {
         </div>
 
         {/* Right panel - state + appointment */}
-        <div className="hidden md:flex flex-col w-56 shrink-0 gap-4">
-          <div className="bg-white border rounded-xl p-4 shadow-sm sticky top-4">
+        <div className="hidden md:flex flex-col w-56 shrink-0 gap-4 self-start sticky top-4">
+          <div className="bg-white border rounded-xl p-4 shadow-sm">
             <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
               State Machine
             </h3>
@@ -408,6 +575,14 @@ export function DemoPage() {
             )}
             {capabilities?.backend_asr_configured && (
               <p className="mt-2 text-xs text-green-600">Backend ASR configured</p>
+            )}
+            {capabilities?.demo_router && (
+              <p className="mt-2 text-xs text-gray-400">
+                {capabilities.natural_replies
+                  ? "Scripted booking steps, replies worded by a local AI model"
+                  : "Scripted booking steps and replies"}
+                {capabilities.neural_voice ? " · natural voice on this computer" : ""}
+              </p>
             )}
           </div>
 

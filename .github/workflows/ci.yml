@@ -31,11 +31,10 @@ jobs:
           cache: "npm"
           cache-dependency-path: dashboard/package-lock.json
 
-      - name: Install Python dependencies
-        run: pip install -e ".[dev]"
-
-      - name: Install dashboard dependencies
-        run: npm ci --prefix dashboard
+      # Same install path as local development: a project .venv plus npm ci.
+      # setup-python puts its 3.13 interpreter on PATH as `python`.
+      - name: Install dependencies
+        run: make install-rag PYTHON=python
 
       - name: Run test suite
-        run: make test
+        run: make test PYTHON=python

@@ -10,6 +10,8 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     setupFiles: "./src/test/setup.ts",
+    // Since vitest 3, restoreMocks only undoes spies; mockReset clears vi.fn() too.
+    mockReset: true,
     restoreMocks: true,
   },
 })

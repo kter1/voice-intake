@@ -518,5 +518,192 @@ class LLMClientChatCompletionsPathTest(unittest.TestCase):
         self.assertEqual(client_gemini._chat_completions_path, "/chat/completions")
 
 
+class LlmBoundaryPhiRedactionTest(unittest.TestCase):
+    """PHI spans must be redacted from every turn transcript at the point text
+    leaves the process for a model provider - including conversation-history
+    turns whose values are absent from the current turn's field candidates."""
+
+    def test_prior_turn_phi_redacted_in_user_message(self):
+        from voice_intake.llm.common import build_user_message
+
+        prompt = {
+            "session_id": "s-1",
+            "current_state": "demographics",
+            "recent_turns": [
+                {
+                    "speaker": "caller",
+                    "transcript": (
+                        "My date of birth is 03/14/1985 and my phone is 555-123-4567"
+                    ),
+                },
+                {"speaker": "caller", "transcript": "Yes that is correct"},
+            ],
+        }
+        user_content = build_user_message(prompt)
+        self.assertNotIn("03/14/1985", user_content)
+        self.assertNotIn("555-123-4567", user_content)
+        self.assertIn("[DOB]", user_content)
+        self.assertIn("[CALLBACK_NUMBER]", user_content)
+
+    def test_spoken_dob_redacted_in_user_message(self):
+        from voice_intake.llm.common import build_user_message
+
+        prompt = {
+            "session_id": "s-1",
+            "current_state": "demographics",
+            "recent_turns": [
+                {"speaker": "caller", "transcript": "I was born March 14th, 1985"},
+            ],
+        }
+        user_content = build_user_message(prompt)
+        self.assertNotIn("March 14th, 1985", user_content)
+        self.assertIn("[DOB]", user_content)
+
+    def test_digit_block_redacted_in_user_message(self):
+        from voice_intake.llm.common import build_user_message
+
+        prompt = {
+            "session_id": "s-1",
+            "current_state": "insurance",
+            "recent_turns": [
+                {"speaker": "caller", "transcript": "My member ID is 123456789"},
+            ],
+        }
+        user_content = build_user_message(prompt)
+        self.assertNotIn("123456789", user_content)
+
+    def test_prompt_dict_keeps_raw_spans_for_in_process_consumers(self):
+        """sanitize happens on a deep copy: DemoRouter still sees raw values."""
+        from voice_intake.llm.common import build_user_message
+
+        prompt = {
+            "session_id": "s-1",
+            "current_state": "demographics",
+            "recent_turns": [
+                {"speaker": "caller", "transcript": "My date of birth is 03/14/1985"},
+            ],
+        }
+        build_user_message(prompt)
+        self.assertEqual(
+            prompt["recent_turns"][0]["transcript"],
+            "My date of birth is 03/14/1985",
+        )
+
+
+class LLMClientSpokenResponseTest(unittest.TestCase):
+    """The optional spoken_response tool argument maps to proposal.spoken_text."""
+
+    def _propose_with_args(self, extra_args: dict):
+        from unittest.mock import patch
+        from voice_intake.llm.client import LLMClient
+
+        args = {
+            "template_id": "opening_disclosure",
+            "variables": {},
+            "requested_transition": "opening",
+            **extra_args,
+        }
+        body = {
+            "choices": [{
+                "message": {
+                    "tool_calls": [{
+                        "function": {"arguments": json.dumps(args)}
+                    }]
+                }
+            }]
+        }
+        response = MagicMock()
+        response.raise_for_status = MagicMock()
+        response.json.return_value = body
+
+        client = LLMClient(base_url="https://api.example.com", model="test-model")
+        with patch.object(client._client, "post", new_callable=AsyncMock) as mock_post:
+            mock_post.return_value = response
+            return _run(client.propose(
+                {"session_id": "s-1", "current_state": "opening", "recent_turns": []},
+                "turn-1",
+            ))
+
+    def test_spoken_response_parsed(self):
+        proposal = self._propose_with_args(
+            {"spoken_response": "Hi there! I can help with scheduling."}
+        )
+        self.assertIsNotNone(proposal)
+        self.assertEqual(proposal.spoken_text, "Hi there! I can help with scheduling.")
+
+    def test_missing_spoken_response_is_none(self):
+        proposal = self._propose_with_args({})
+        self.assertIsNotNone(proposal)
+        self.assertIsNone(proposal.spoken_text)
+
+
+class LLMClientMaxRetriesTest(unittest.TestCase):
+    """LLM_MAX_RETRIES must actually bound retry attempts (was hardcoded to 3)."""
+
+    def test_default_max_retries_is_three(self):
+        from voice_intake.llm.client import LLMClient
+
+        client = LLMClient(base_url="https://api.example.com", model="test-model")
+        self.assertEqual(client._max_retries, 3)
+
+    def test_custom_max_retries_stored(self):
+        from voice_intake.llm.client import LLMClient
+
+        client = LLMClient(
+            base_url="https://api.example.com", model="test-model", max_retries=1
+        )
+        self.assertEqual(client._max_retries, 1)
+
+    def test_max_retries_bounds_attempts(self):
+        """max_retries=1 means exactly 2 attempts (initial + one retry) on timeout."""
+        from unittest.mock import patch
+        from voice_intake.llm.client import LLMClient
+
+        client = LLMClient(
+            base_url="https://api.example.com", model="test-model", max_retries=1
+        )
+        with patch.object(client._client, "post", new_callable=AsyncMock) as mock_post:
+            mock_post.side_effect = httpx.TimeoutException("simulated timeout")
+            result = _run(client.propose(
+                {"session_id": "s-1", "current_state": "opening", "recent_turns": []},
+                "turn-1",
+            ))
+        self.assertIsNone(result)
+        self.assertEqual(mock_post.call_count, 2)
+
+    def test_ollama_client_max_retries_stored(self):
+        from voice_intake.llm.ollama_client import OllamaClient
+
+        client = OllamaClient(
+            base_url="http://localhost:11434", model="llama3.1:8b", max_retries=2
+        )
+        self.assertEqual(client._max_retries, 2)
+
+    def test_build_llm_client_passes_max_retries_from_settings(self):
+        from voice_intake.api.app import _build_llm_client
+        from voice_intake.config import Settings
+
+        settings = Settings(
+            mock_llm=False,
+            llm_provider="remote",
+            llm_base_url="https://api.example.com",
+            llm_model="test-model",
+            llm_api_key="test-key",
+            llm_max_retries=1,
+        )
+        client = _build_llm_client(settings)
+        self.assertIsNotNone(client)
+        self.assertEqual(client._max_retries, 1)
+
+        settings_ollama = Settings(
+            mock_llm=False,
+            llm_provider="ollama",
+            llm_max_retries=2,
+        )
+        client_ollama = _build_llm_client(settings_ollama)
+        self.assertIsNotNone(client_ollama)
+        self.assertEqual(client_ollama._max_retries, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

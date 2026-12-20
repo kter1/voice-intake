@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from voice_intake.api.app import create_app
+from voice_intake.replies import ReplyComposer, load_practice_facts
 from voice_intake.api.deps import get_store
 from voice_intake.config import Settings
 from voice_intake.db import SQLAuditStore, create_tables, get_engine, make_session_factory
@@ -60,6 +61,8 @@ def demo_app(tmp_path):
     app.state.demo_router = DemoRouter(
         session_factory=factory, audit_secret="test-audit-secret"
     )
+    # Same reason: the scripted demo's reply composer (no model, as in `make dev`).
+    app.state.reply_composer = ReplyComposer(facts=load_practice_facts(None))
     return app, store
 
 
@@ -97,6 +100,32 @@ def _appt(client: TestClient, sid: str) -> tuple[int, dict | None]:
 
 
 # ── Opening / entry state ───────────────────────────────────────────────────
+
+
+def test_opening_a_call_warms_up_the_reply_model(demo_app):
+    """Ollama unloads an idle model; each call reloads it while the greeting plays."""
+    app, _ = demo_app
+
+    class Spy:
+        warmed = 0
+
+        async def warm_up(self):
+            Spy.warmed += 1
+
+    app.state.reply_composer = Spy()
+    _open_session(TestClient(app, raise_server_exceptions=True))
+    assert Spy.warmed == 1
+
+
+def test_diagnosis_request_is_declined_but_its_reason_is_kept(client):
+    sid = _open_session(client)
+    response = _turn(client, sid, "Can you diagnose my knee pain?")
+    assert response["current_state"] == CallState.IDENTITY_CAPTURE.value
+    spoken = response["voice_action"]["spoken_text"]
+    assert spoken.startswith("I'm not able to answer medical questions")
+    assert spoken.endswith("Could I get your full name, please?")
+    assert _appt(client, sid)[1]["reason_for_visit"] == "my knee pain"
+
 
 
 def test_demo_session_opens_at_opening_state(client):
@@ -308,15 +337,20 @@ def test_correction_at_field_states_routes_to_handoff(client, state, walk):
 
 
 def test_off_script_question_at_insurance_does_not_become_unknown_insurance(client):
-    """REGRESSION for §1.7b: 'Do you take walk-ins?' at INSURANCE → handoff;
-    appointment.insurance_name is NOT set to the question text."""
+    """REGRESSION for §1.7b: 'Do you take walk-ins?' at INSURANCE is answered
+    (here, with no model: deferred to staff) and the insurance question asked
+    again; appointment.insurance_name is NOT set to the question text."""
     sid = _open_session(client)
     _turn(client, sid, "I need an appointment")
     _turn(client, sid, "Foot pain")
     _turn(client, sid, "John Smith")
     _turn(client, sid, "1/1/1990")
     response = _turn(client, sid, "Do you take walk-ins?")
-    assert response["voice_action"]["template_id"] == "human_handoff"
+    assert response["voice_action"]["template_id"] == "insurance_prompt"
+    assert response["current_state"] == CallState.INSURANCE.value
+    spoken = response["voice_action"]["spoken_text"]
+    assert spoken.startswith("I don't have that information here")
+    assert spoken.endswith("Which insurance will you be using for this visit?")
 
     # Appointment must not have stored "Do You Take Walk-ins" as insurance_name.
     _, body = _appt(client, sid)

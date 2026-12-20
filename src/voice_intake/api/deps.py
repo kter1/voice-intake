@@ -45,6 +45,11 @@ def get_demo_router(request: Request) -> object | None:
     return getattr(request.app.state, "demo_router", None)
 
 
+def get_reply_composer(request: Request) -> object | None:
+    """Return the scripted demo's ReplyComposer, or None if not configured."""
+    return getattr(request.app.state, "reply_composer", None)
+
+
 def get_safety_pre_router(request: Request) -> object:
     router = getattr(request.app.state, "safety_pre_router", None)
     if router is None:

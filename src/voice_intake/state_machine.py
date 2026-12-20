@@ -10,6 +10,11 @@ ALLOWED_TRANSITIONS: dict[CallState, frozenset[CallState]] = {
             CallState.CONSENT_RECORDING,
             CallState.CONSENT_AI_ASSISTANCE,
             CallState.REASON_FOR_VISIT,  # demo flow: skip consent, go straight to scheduling
+            # demo flow: the caller gave the reason in their first sentence
+            # ("an appointment for knee pain"), so ask for the name next.
+            # Consent-requiring profiles leave OPENING before the first turn
+            # (start_after_opening), so this does not bypass consent.
+            CallState.IDENTITY_CAPTURE,
             CallState.HUMAN_TAKEOVER,
             CallState.EMERGENCY_EXIT,
         }

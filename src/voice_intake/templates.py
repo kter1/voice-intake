@@ -70,7 +70,10 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_states=frozenset({CallState.OPENING}),
             allowed_variables={},
             interruptible=False,
-            content="You're speaking with an AI assistant. How can I help?",
+            content=(
+                "Hi there! You're speaking with an AI assistant. I can help you book an "
+                "appointment. What can I do for you today?"
+            ),
         ),
         "recording_consent_prompt": Template(
             template_id="recording_consent_prompt",
@@ -100,7 +103,7 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
                 "field_label": TemplateVariableSpec("field_label", r"[A-Za-z _-]{2,40}"),
             },
             interruptible=True,
-            content="Please tell me your {{field_label}}.",
+            content="Could you tell me your {{field_label}}?",
         ),
         "readback_confirmation": Template(
             template_id="readback_confirmation",
@@ -112,14 +115,14 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
                 ),
             },
             interruptible=True,
-            content="I have {{field_label}} ending in {{masked_value}}. Is that correct?",
+            content="I have your {{field_label}} ending in {{masked_value}}. Is that right?",
         ),
         "identity_threshold_denial": Template(
             template_id="identity_threshold_denial",
             allowed_states=frozenset({CallState.IDENTITY_CAPTURE}),
             allowed_variables={},
             interruptible=False,
-            content="I cannot continue until a staff member joins the call.",
+            content="I'm sorry, I can't continue until a staff member joins the call.",
         ),
         "hold_message": Template(
             template_id="hold_message",
@@ -128,7 +131,19 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             ),
             allowed_variables={},
             interruptible=True,
-            content="Please hold one moment.",
+            content="Just one moment, please.",
+            model_facing=False,
+        ),
+        # First model timeout (demo profile). Nothing retries by itself, so the
+        # caller must be asked to speak again, not told to wait.
+        "timeout_retry_prompt": Template(
+            template_id="timeout_retry_prompt",
+            allowed_states=frozenset(
+                state for state in CallState if state != CallState.CLOSE
+            ),
+            allowed_variables={},
+            interruptible=True,
+            content="Sorry, I missed that. Could you say it again, please?",
             model_facing=False,
         ),
         "emergency_redirect": Template(
@@ -166,39 +181,44 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_states=frozenset({CallState.OPENING, CallState.REASON_FOR_VISIT}),
             allowed_variables={},
             interruptible=True,
-            content="What is the reason for the visit?",
+            content="What brings you in today?",
         ),
         "patient_name_prompt": Template(
             template_id="patient_name_prompt",
-            allowed_states=frozenset({CallState.REASON_FOR_VISIT, CallState.IDENTITY_CAPTURE}),
+            allowed_states=frozenset(
+                {CallState.OPENING, CallState.REASON_FOR_VISIT, CallState.IDENTITY_CAPTURE}
+            ),
             allowed_variables={},
             interruptible=True,
-            content="What is your full name?",
+            content="Okay. Could I get your full name, please?",
         ),
         "dob_prompt": Template(
             template_id="dob_prompt",
             allowed_states=frozenset({CallState.IDENTITY_CAPTURE, CallState.DEMOGRAPHICS}),
             allowed_variables={},
             interruptible=True,
-            content="What is your date of birth?",
+            content="Thank you. And what's your date of birth?",
         ),
         "dob_clarification": Template(
             template_id="dob_clarification",
             allowed_states=frozenset({CallState.DEMOGRAPHICS}),
             allowed_variables={},
             interruptible=True,
-            content="I didn't catch the date of birth. Please say it like month, day, year.",
+            content=(
+                "Sorry, I didn't quite catch that. Could you tell me your date of birth, like "
+                "March 4th, 1985?"
+            ),
         ),
         "insurance_prompt": Template(
             template_id="insurance_prompt",
             allowed_states=frozenset({CallState.DEMOGRAPHICS, CallState.INSURANCE}),
             allowed_variables={},
             interruptible=True,
-            content="What insurance should we use for this appointment?",
+            content="Great. Which insurance will you be using for this visit?",
         ),
         "insurance_in_network": Template(
             template_id="insurance_in_network",
-            allowed_states=frozenset({CallState.INSURANCE}),
+            allowed_states=frozenset({CallState.INSURANCE, CallState.READBACK}),
             allowed_variables={
                 "insurance_name": TemplateVariableSpec(
                     "insurance_name", r"[A-Za-z0-9 \-&'.]{1,80}"
@@ -206,13 +226,13 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             },
             interruptible=True,
             content=(
-                "I'm showing {{insurance_name}} as in network. "
-                "I can schedule the appointment. Is that okay?"
+                "Good news, {{insurance_name}} is in network. Would you like me to go ahead and"
+                " book the appointment?"
             ),
         ),
         "insurance_out_of_network": Template(
             template_id="insurance_out_of_network",
-            allowed_states=frozenset({CallState.INSURANCE}),
+            allowed_states=frozenset({CallState.INSURANCE, CallState.READBACK}),
             allowed_variables={
                 "insurance_name": TemplateVariableSpec(
                     "insurance_name", r"[A-Za-z0-9 \-&'.]{1,80}"
@@ -220,13 +240,13 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             },
             interruptible=True,
             content=(
-                "I'm showing {{insurance_name}} as out of network for this demo. "
-                "You may have higher out-of-pocket costs. Do you still want to continue?"
+                "It looks like {{insurance_name}} is out of network for this demo, so your "
+                "out-of-pocket costs may be higher. Would you still like to continue?"
             ),
         ),
         "insurance_unknown": Template(
             template_id="insurance_unknown",
-            allowed_states=frozenset({CallState.INSURANCE}),
+            allowed_states=frozenset({CallState.INSURANCE, CallState.READBACK}),
             allowed_variables={
                 "insurance_name": TemplateVariableSpec(
                     "insurance_name", r"[A-Za-z0-9 \-&'.]{1,80}"
@@ -234,18 +254,18 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             },
             interruptible=True,
             content=(
-                "I can't verify {{insurance_name}} in this demo. "
-                "I can still schedule the request for staff review. Is that okay?"
+                "I'm not able to verify {{insurance_name}} in this demo, but I can still send "
+                "your request to our staff to review. Would that be okay?"
             ),
         ),
         "insurance_not_provided": Template(
             template_id="insurance_not_provided",
-            allowed_states=frozenset({CallState.INSURANCE}),
+            allowed_states=frozenset({CallState.INSURANCE, CallState.READBACK}),
             allowed_variables={},
             interruptible=True,
             content=(
-                "I can continue without insurance, but staff may need to review "
-                "the request. Is that okay?"
+                "No problem. I can continue without insurance, though our staff may need to "
+                "review the request. Is that all right?"
             ),
         ),
         "appointment_scheduled": Template(
@@ -254,8 +274,8 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_variables={},
             interruptible=False,
             content=(
-                "Your appointment has been scheduled. "
-                "A staff member can review the intake summary if needed."
+                "You're all set. Your appointment is booked, and a staff member can review the "
+                "details if anything needs a follow-up. Thanks for calling!"
             ),
         ),
         "appointment_request_created": Template(
@@ -264,8 +284,8 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_variables={},
             interruptible=False,
             content=(
-                "Your appointment request has been created for staff review. "
-                "A staff member can review the intake summary if needed."
+                "All done. I've sent your appointment request to our staff for review, and "
+                "they'll follow up if anything else is needed. Thanks for calling!"
             ),
         ),
         "human_handoff": Template(
@@ -283,7 +303,7 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             ),
             allowed_variables={},
             interruptible=False,
-            content="Of course. I'll alert staff to continue from here.",
+            content="Of course. I'll get a staff member to help you from here.",
         ),
         "cannot_schedule_without_identity": Template(
             template_id="cannot_schedule_without_identity",
@@ -297,8 +317,8 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_variables={},
             interruptible=False,
             content=(
-                "I can't schedule without that information, "
-                "but I can alert staff to continue."
+                "I understand. I can't book the appointment without that information, but I can"
+                " have a staff member help you from here."
             ),
         ),
         "field_explanation_for_reason": Template(
@@ -307,8 +327,8 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_variables={},
             interruptible=True,
             content=(
-                "Staff use this to understand what type of appointment you need. "
-                "What is the reason for the visit?"
+                "It helps our staff understand what kind of appointment you need. So, what "
+                "brings you in today?"
             ),
         ),
         "field_explanation_for_name": Template(
@@ -317,8 +337,8 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_variables={},
             interruptible=True,
             content=(
-                "Staff use this to match the correct patient record and prepare "
-                "the appointment request. What is your full name?"
+                "It helps our staff find the right patient record and prepare your appointment "
+                "request. Could I get your full name, please?"
             ),
         ),
         "field_explanation_for_dob": Template(
@@ -327,8 +347,8 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_variables={},
             interruptible=True,
             content=(
-                "Staff use this to match the correct patient record and avoid mixing up "
-                "patients with similar names. What is your date of birth?"
+                "It helps our staff match the right patient record, so people with similar "
+                "names don't get mixed up. What's your date of birth?"
             ),
         ),
         "field_explanation_for_insurance": Template(
@@ -337,8 +357,8 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_variables={},
             interruptible=True,
             content=(
-                "Staff use this to check the demo network status and prepare the "
-                "appointment request. What insurance should we use for this appointment?"
+                "It helps our staff check network status for this demo and prepare your "
+                "appointment request. Which insurance will you be using?"
             ),
         ),
         "demo_capabilities_prompt": Template(
@@ -347,9 +367,9 @@ DEFAULT_TEMPLATE_BUNDLE = TemplateBundle(
             allowed_variables={},
             interruptible=True,
             content=(
-                "I can help with a demo appointment intake, collect scheduling details, "
-                "answer configured practice-policy questions when available, and route emergencies "
-                "or staff handoff when needed. To start scheduling, tell me the reason for the visit."
+                "I can help you book an appointment, answer some questions about the practice's"
+                " policies, and connect you with staff, or with emergency help if you need it. "
+                "To get started, what brings you in today?"
             ),
         ),
     },

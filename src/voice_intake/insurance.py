@@ -15,6 +15,7 @@ IN_NETWORK: frozenset[str] = frozenset(
         "aetna",
         "blue cross",
         "blue shield",
+        "blue cross blue shield",
         "bcbs",
         "cigna",
         "united healthcare",
@@ -48,6 +49,46 @@ def _safe_unknown_display(raw: str) -> str:
     return safe.title() if safe else "Unknown"
 
 
+# How callers say it: "I have Aetna", "it's Cigna", "my insurance is Kaiser",
+# "I'm on United Healthcare", "we've got Oscar". Stripped before matching so
+# the exact-match tables still decide the status.
+_LEAD_IN_RE = re.compile(
+    r"^(?:(?:um|uh|yes|yeah|sure|ok|okay|so|well)\s+)*"
+    r"(?:(?:i|we)\s+(?:have|use|got|ve\s+got|have\s+got)|(?:i|we)ve\s+got|its|it\s+is"
+    r"|im\s+on|i\s+am\s+on|were\s+on|we\s+are\s+on|i\s+go\s+through|through"
+    r"|(?:my|our)\s+(?:insurance|insurance\s+company|plan|carrier)(?:\s+is)?)\s+",
+)
+_TRAILING_RE = re.compile(r"\s+(?:insurance|please|thanks|thank\s+you)$")
+
+# "I don't have insurance", "I'll pay out of pocket", "I have no insurance".
+_NO_INSURANCE_RE = re.compile(
+    r"\b(?:(?:dont|do\s+not|doesnt)\s+have(?:\s+any)?|no|without(?:\s+any)?)\s+insurance\b"
+    r"|\bout\s+of\s+pocket\b|\bself\s?pay\b|\buninsured\b"
+)
+
+_KNOWN_CARRIERS = sorted(IN_NETWORK | OUT_OF_NETWORK, key=len, reverse=True)
+
+
+def find_known_carrier(raw: str) -> str | None:
+    """Return the first known demo carrier named anywhere in ``raw``.
+
+    Used for questions such as "Do you take Aetna?", where the caller is
+    really giving an answer. Longest names win ("blue cross blue shield"
+    over "blue cross").
+    """
+    norm = f" {_normalize(raw)} "
+    for name in _KNOWN_CARRIERS:
+        if f" {name} " in norm:
+            return name
+    return None
+
+
+def _strip_lead_in(norm: str) -> str:
+    stripped = _LEAD_IN_RE.sub("", norm, count=1)
+    stripped = _TRAILING_RE.sub("", stripped).strip()
+    return stripped or norm
+
+
 def check_network_status(raw: str) -> tuple[InsuranceNetworkStatus, str]:
     """Return (network_status, display_name) for a raw insurance string.
 
@@ -55,9 +96,13 @@ def check_network_status(raw: str) -> tuple[InsuranceNetworkStatus, str]:
     form for known entries.  Self-pay / no-insurance returns NOT_PROVIDED with
     display name "self-pay".
     """
-    norm = _normalize(raw)
+    full = _normalize(raw)
+    norm = _strip_lead_in(full)
+    if norm != full:
+        # Display the plan, not the lead-in: "I have FooCare" -> "Foocare".
+        raw = norm
 
-    if norm in SELF_PAY:
+    if full in SELF_PAY or norm in SELF_PAY or _NO_INSURANCE_RE.search(full):
         return InsuranceNetworkStatus.NOT_PROVIDED, "self-pay"
 
     if norm in IN_NETWORK:

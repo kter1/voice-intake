@@ -107,7 +107,7 @@ class ModelFacingTemplateTest(unittest.TestCase):
     def test_other_templates_default_to_model_facing(self):
         bundle = DEFAULT_TEMPLATE_BUNDLE
         for tid, template in bundle.templates.items():
-            if tid == "hold_message":
+            if tid in {"hold_message", "timeout_retry_prompt"}:
                 continue
             self.assertTrue(
                 template.model_facing,

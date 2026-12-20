@@ -184,3 +184,49 @@ class TelephonyAuthTest(unittest.TestCase):
             WEBHOOK, data=params, headers={"X-Twilio-Signature": signature}
         )
         self.assertEqual(response.status_code, 200)
+
+
+def test_health_check_is_open_but_says_nothing_else():
+    """The launcher waits on /healthz, which must work with API_KEY set."""
+    from fastapi.testclient import TestClient
+
+    from voice_intake.api.app import create_app
+    from voice_intake.config import Settings
+
+    app = create_app(Settings(
+        mock_llm=True, mock_rag=True, tts_enabled=False, database_url="sqlite:///:memory:",
+        api_key="test-key", audit_hmac_secret="test-audit", stream_auth_secret="test-stream",
+    ))
+    with TestClient(app) as client:
+        resp = client.get("/healthz")
+        assert (resp.status_code, resp.json()) == (200, {"status": "ok"})
+        assert client.get("/capabilities").status_code == 401
+        assert client.get("/healthz/../capabilities").status_code == 401
+
+
+def test_dashboard_origin_is_added_to_configured_origins():
+    from fastapi.testclient import TestClient
+
+    from voice_intake.api.app import create_app
+    from voice_intake.config import Settings
+
+    app = create_app(Settings(
+        mock_llm=True, mock_rag=True, tts_enabled=False, database_url="sqlite:///:memory:",
+        api_key="", cors_origins=["https://dashboard.example"],
+        dashboard_origin="http://localhost:5174",
+    ))
+    with TestClient(app) as client:
+        for origin in ("https://dashboard.example", "http://localhost:5174", "http://localhost:5173"):
+            headers = client.get("/healthz", headers={"Origin": origin}).headers
+            assert headers.get("access-control-allow-origin") == origin
+
+
+def test_negative_retry_count_is_refused():
+    import pydantic
+    import pytest
+
+    from voice_intake.config import Settings
+
+    assert Settings(llm_max_retries=0).llm_max_retries == 0
+    with pytest.raises(pydantic.ValidationError):
+        Settings(llm_max_retries=-1)

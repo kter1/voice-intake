@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -31,9 +32,27 @@ class Settings(BaseSettings):
     # consent gates and enters at OPENING (used by the public scheduling demo,
     # which is not actually recording calls).  Independent of demo_router.
     policy_profile: Literal["default", "demo"] = "default"
+    # With DEMO_ROUTER: let the local Ollama model word the script's replies
+    # (a short acknowledgment, answers to off-script questions from the
+    # practice facts). The router still decides every step; any model line
+    # that is slow or fails its checks is dropped for the script wording.
+    natural_replies: bool = False
+    reply_timeout_seconds: float = 8.0
+    # How long Ollama keeps the reply model loaded after a reply. A negative
+    # duration such as "-1m" means "until told otherwise" (make demo-local).
+    reply_model_keep_alive: str = "30m"
+    # Neural voice for the browser demo (Kokoro, `make install-voice`). Used
+    # automatically when its files are present; TTS_ENABLED=false turns it off.
+    tts_enabled: bool = True
+    tts_model_dir: str = "models/kokoro"
+    # The int8 model is about twice as fast on a laptop CPU as the full
+    # kokoro-v1.0.onnx, which `make install-voice KOKORO_MODEL=...` can fetch.
+    tts_model_file: str = "kokoro-v1.0.int8.onnx"
+    tts_voice: str = "af_heart"
     llm_chat_completions_path: str = "/v1/chat/completions"
     llm_timeout_seconds: float = 8.0
-    llm_max_retries: int = 3
+    # 0 means one attempt. Negative values would mean no attempt at all.
+    llm_max_retries: int = Field(default=3, ge=0)
     api_key: str = ""
     stream_auth_secret: str = ""
     audit_hmac_secret: str = ""
@@ -46,6 +65,9 @@ class Settings(BaseSettings):
     patient_lookup_csv: str = ""
     # CORS (comma-separated origins added to the defaults localhost:5173 + 4173)
     cors_origins: list[str] = []
+    # Where scripts/run-stack.sh is serving the dashboard, added to the origins
+    # above. Set by the launcher when port 5173 is taken.
+    dashboard_origin: str = ""
     # Telephony - Twilio (Phase 8)
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""

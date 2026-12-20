@@ -25,6 +25,32 @@ The system illustrates an inbound-call flow end-to-end against synthetic data: S
 
 ## Quickstart - AI Demo
 
+### Easiest: `make demo-local` - one command, no API key
+
+On a Mac with [Homebrew](https://brew.sh), install the tools once:
+
+```bash
+brew install python@3.13 node && brew install --cask ollama google-chrome
+```
+
+Then, in the project folder, start the demo. It is the same command every time:
+
+```bash
+make demo-local
+```
+
+When the terminal prints **READY**, the demo opens in Chrome. Press **Start the call**, allow the microphone, and talk. Press Ctrl-C in the terminal to stop.
+
+The first run downloads about 5 GB (the AI model) and 120 MB (the voice). Later runs take under a minute. The command sorts out the usual problems itself:
+
+| Situation | What happens |
+|-----------|--------------|
+| Ollama isn't running, or its app can't read your models drive | Starts its own Ollama, and stops it when you finish |
+| The AI model isn't downloaded | Downloads it |
+| The demo is already running, or an old run left servers behind | Stops those and starts fresh |
+| Another program uses port 8000 or 5173 | Leaves it alone and uses the next free port |
+| Ollama can't be used at all | Starts anyway with the scripted wording, and prints numbered steps to fix it |
+
 ### Primary: `make demo` - AI Demo (BYOK OpenAI-compatible remote LLM + seeded RAG)
 
 This is the **primary AI demo path**. It demonstrates how a supervised AI intake workflow handles flexible caller input with LLM grounding and safety gates, running at phone-call pace when configured with a low-latency provider. The flow uses synthetic demo data only.
@@ -52,7 +78,9 @@ The demo starts the backend on `:8000` and the dashboard on `:5173`. Open **http
 
 > **What the demo does:** Run a real LLM with the demo prompt profile. Responses are generated through the LLM path and constrained by deterministic validation. The assistant is grounded in the seeded demo practice-policy corpus for questions about scheduling, insurance, and scope. ASR, eligibility, patient lookup, and Twilio validation remain mocked for local evaluation.
 
-> **No scripted behavior:** `make demo` does not use `DemoRouter` or `MOCK_LLM`. If the LLM times out, the session escalates to human takeover through timeout handling.
+> **Natural-language responses (demo profile):** In the demo policy profile, the LLM may propose a short conversational phrasing (`spoken_response`) alongside its template selection. A deterministic, reject-only speech guard (length bounds, unmasked-digit detection, markup rejection, clinical-language deny list) decides whether that phrasing is spoken; on any guard failure the approved template text is used instead. The template/validator gate on state transitions is unchanged, the guard outcome (and a hash of the spoken text, never the text itself) is recorded in the audit trail, and the default profile (telephony and any non-demo deployment) remains template-only. The guard is demo-grade screening: it does not detect names or other non-numeric PHI, and it is not a reviewed clinical-safety control.
+
+> **No scripted behavior:** `make demo` does not use `DemoRouter` or `MOCK_LLM`. In the demo profile, the first consecutive LLM timeout asks the caller to repeat and tries again with their next words; a second consecutive timeout escalates to human takeover. The default profile escalates immediately. When the provider doesn't answer, expect about `LLM_TIMEOUT_SECONDS` × (`LLM_MAX_RETRIES` + 1) of silence plus short pauses between attempts. That is an estimate, not a limit; set `LLM_MAX_RETRIES=1` for phone-pace demos.
 
 > **Demo policy:** The demo forces `POLICY_PROFILE=demo`, which skips recording and AI-assistance consent gates because this portfolio demo is not actually recording calls. The default policy (used by telephony and any non-demo deployment) still requires both consents.
 
@@ -64,7 +92,7 @@ The demo starts the backend on `:8000` and the dashboard on `:5173`. Open **http
 
 ## Manual QA Checklist
 
-Start with `make demo` or `make demo-local` and open `http://localhost:5173/demo`. Expected responses:
+Start with `make demo` and open `http://localhost:5173/demo`. Expected responses (for `make demo-local`, see [How `make demo-local` talks](#how-make-demo-local-talks)):
 
 - **"Who are you?"** -> AI explains it is an intake assistant for scheduling, not diagnosis. (Static meta-question fast path: deterministic response)
 - **"Why do you need my name?"** -> AI explains; does not silently advance the flow.
@@ -121,6 +149,9 @@ make test       # full backend + dashboard test suite
 | GET  | `/sessions` | List all sessions |
 | POST | `/telephony/twilio/voice` | Twilio inbound webhook, returns TwiML |
 | POST | `/knowledge/upload` | Ingest PDF/DOCX/TXT into ChromaDB |
+| GET  | `/capabilities` | Which modes are on (scripted demo, natural replies, neural voice) |
+| GET  | `/tts/voices` | Neural voices installed on the backend (empty list if none) |
+| POST | `/tts` | One spoken WAV clip for up to 400 characters of text |
 | WS   | `/ws/supervisors` | Real-time takeover alerts |
 | WS   | `/ws/telephony/{id}` | Twilio Media Stream to Deepgram to turn pipeline |
 
@@ -153,6 +184,13 @@ All settings are read from environment variables or a `.env` file (see `.env.exa
 | `STREAM_AUTH_SECRET` | - | Signs Twilio media-stream WebSocket tokens |
 | `AUDIT_HMAC_SECRET` | - | Signs the per-session audit chain |
 | `VITE_API_KEY` | - | Internal dashboard build-time API key forwarding |
+| `NATURAL_REPLIES` | `false` (`true` in `make demo-local`) | Scripted demo (`DEMO_ROUTER=true`): let the local Ollama model word acknowledgments and answer questions from the practice facts |
+| `REPLY_MODEL_KEEP_ALIVE` | `30m` (`-1m`, meaning always, in `make demo-local`) | How long Ollama keeps the model loaded after a reply |
+| `REPLY_TIMEOUT_SECONDS` | `8` | Longest wait for a model answer before the deferral is spoken (acknowledgments: at most 3 s) |
+| `TTS_ENABLED` | `true` | Serve the local neural voice when `kokoro-onnx` and the model files are installed |
+| `TTS_MODEL_DIR` | `models/kokoro` | Where `make install-voice` puts the voice model |
+| `TTS_MODEL_FILE` | `kokoro-v1.0.int8.onnx` | `kokoro-v1.0.onnx` for the full-precision model |
+| `TTS_VOICE` | `af_heart` | Default neural voice |
 
 ### Internal dashboard trust model
 
@@ -226,16 +264,44 @@ All settings are read from environment variables or a `.env` file (see `.env.exa
 ## Development
 
 ```bash
-make install      # Python deps + npm install
+make install      # .venv (Python 3.13) + dashboard npm ci; quick, enough for make dev
+make install-rag  # adds the RAG extra (chromadb + torch embeddings); demo targets run it for you
 make demo         # BYOK remote LLM demo + seeded RAG (requires .env)
-make demo-local   # no-API-cost demo: local Ollama + seeded RAG (slower, no key needed)
+make install-voice # adds the local neural voice (Kokoro); demo-local runs it for you
+make demo-local   # no-API-cost demo: scripted steps, replies worded by local Ollama, neural voice
 make dev          # internal smoke: scripted/deterministic path (no LLM)
 make dev-real     # real providers from .env (all services real)
 make test         # backend + dashboard regression suites
 make clean        # kill servers, remove __pycache__
 ```
 
-Python 3.13+ and Node 18+ required.
+Requires **Python 3.13** and **Node 20.19+** (or 22.12+, for Vite 8).
+
+- All Python commands run from a project-local `.venv` that `make install` creates with `python3.13`; the system `python3` is never used. Newer Pythons such as 3.15 are not supported yet, because `onnxruntime` (needed by `chromadb`) ships no wheels for them. On macOS: `brew install python@3.13`. To use another interpreter: `make install PYTHON=/path/to/python3.13`. To rebuild from scratch: `rm -rf .venv && make install`.
+- Every run target starts the backend, waits until it answers, starts the dashboard and opens the page in Chrome (`OPEN_BROWSER=0` to skip that). Ctrl-C stops everything. Running a target again restarts it cleanly: servers left over from this checkout are stopped, and ports used by other programs are skipped. The backend only accepts connections from this computer; set `BACKEND_HOST=0.0.0.0` (and an `API_KEY`) to open it to your network.
+- `make demo-local` and `make dev-ollama` use the Ollama at `OLLAMA_BASE_URL` if it answers. Otherwise they start their own on the first free port from `:11435` (log: `.run/ollama.log`), download the model if needed, and keep it loaded until you stop. Without a usable Ollama, `demo-local` runs with the scripted wording and `dev-ollama` stops; both print the steps to fix it.
+- The knowledge base (ChromaDB, local `sentence-transformers` embeddings, which pull in torch, and PDF/DOCX parsing) is the optional `rag` extra. `make dev`, `make dev-ollama` and `make demo-local` don't need it, so a fresh clone is ready in about a minute. `make demo`, `make dev-real` and `make test` install it automatically; the first time takes several minutes. Without it, `/knowledge` endpoints answer 503, and starting with `MOCK_RAG=false` stops with instructions.
+
+### How `make demo-local` talks
+
+The booking steps (reason, name, date of birth, insurance, confirmation) are scripted, so the call always reaches a booking. A local model (`OLLAMA_MODEL`, default `llama3.1:8b`) only words short acknowledgments and picks the facts that answer questions:
+
+- **Acknowledgments.** "Sorry to hear about your knee." / "Thanks, Jordan." in front of the next question. An acknowledgment is dropped (the scripted line is spoken alone) if it is long, asks or promises anything, contains digits, speaks for the practice, repeats an earlier line, or takes over 3 seconds.
+- **Questions mid-call.** The model answers from a short list of practice facts (`data/rag_seed/demo_practice/*.txt` plus the demo insurance tables), then the step is asked again. The model only picks which fact answers the question. The caller hears that fact in the practice's own words, never the model's version of it (a long list of insurance plans is cut down to the ones asked about). If no fact fits, or it takes over 8 seconds, the caller hears "I don't have that information here, but our staff can follow up with you about it."
+- **Fixed answers, no model.** "Who am I talking to?" always gets the AI disclosure. Requests for a diagnosis or treatment advice get "I'm not able to answer medical questions, but a clinician can go over that with you at your visit." Emergency, hand-off, consent and closing lines are never reworded.
+- What the caller said is redacted (dates, phone and ID numbers) before it reaches the model. Wording from the model must also pass the speech guard, and its hash goes in the audit trail. Scripted lines are recorded by template ID instead, with an empty hash.
+- The AI model and the neural voice run on this computer. **Speech recognition does not:** Chrome and Edge send microphone audio to Google or Microsoft to turn it into text. Use made-up details, or type instead.
+- Without Ollama, or with `make demo-local NATURAL_REPLIES=false`, the same call runs with the scripted wording.
+
+On an M2 Mac with 16 GB, acknowledgments take about 1 second and answers 1.5 to 4 seconds. Other heavy work on the computer slows them down. `make demo-local` keeps the model loaded while it runs; if it is ever unloaded, the scripted wording covers until it is back.
+
+`make dev-ollama` is the other local mode: the model picks every step itself. It is much slower on a laptop and easily stalls, so use it to test the AI-led path, not to show the demo.
+
+### Voice in the browser demo
+
+- `make demo-local` installs a neural voice that runs on this computer (Kokoro, via `kokoro-onnx`; `make install-voice` downloads about 120 MB into `models/kokoro/`, checksum-verified). It is the default voice when installed, and the voice menu lists eight voices under **Natural voices (this computer)**. Each sentence is made while the previous one plays. If it fails, the browser's voice takes over for the rest of the reply. `make install-voice` uses the smaller int8 model; for the full-precision one (325 MB, a little cleaner, about twice as slow), run `make install-voice KOKORO_MODEL=kokoro-v1.0.onnx` and start with `TTS_MODEL_FILE=kokoro-v1.0.onnx`. The voice package depends on `phonemizer` and `espeak-ng`, which are GPL-3.0 licensed.
+- Without the neural voice, the assistant speaks with the most natural English voice the browser offers. It prefers neural or "Natural" voices (Edge), Premium or Enhanced voices (macOS), then Google voices (Chrome). Change the voice with the picker next to **Voice on**; the choice is remembered. On macOS, a downloaded Premium voice (System Settings → Accessibility → Spoken Content → System Voice → Manage Voices) sounds much better than the built-in ones.
+- After you speak once, the conversation is hands-free. Your turn is sent when you pause, and the microphone reopens after each spoken reply. Tap the microphone to talk over the assistant or to send early. Typed turns never open the microphone.
 
 ---
 

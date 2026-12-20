@@ -20,6 +20,8 @@ class StateMachineTest(unittest.TestCase):
         removing any pre-existing transitions."""
         # OPENING → REASON_FOR_VISIT added for demo flow (skips consent)
         self.assertTrue(can_transition(CallState.OPENING, CallState.REASON_FOR_VISIT))
+        # Caller gave the reason in their first sentence: ask for the name next.
+        self.assertTrue(can_transition(CallState.OPENING, CallState.IDENTITY_CAPTURE))
         # Pre-existing OPENING → CONSENT_* transitions must be preserved
         self.assertTrue(can_transition(CallState.OPENING, CallState.CONSENT_RECORDING))
         self.assertTrue(can_transition(CallState.OPENING, CallState.CONSENT_AI_ASSISTANCE))
