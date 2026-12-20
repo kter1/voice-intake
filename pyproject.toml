@@ -6,7 +6,6 @@ build-backend = "setuptools.build_meta"
 name = "voice-intake"
 version = "0.2.0"
 description = "Supervised AI voice intake system for healthcare."
-license = {text = "MIT"}
 authors = [{name = "kter1"}]
 requires-python = ">=3.13"
 dependencies = [
